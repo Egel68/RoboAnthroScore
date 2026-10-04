@@ -16,9 +16,180 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from .data import ROBOTS, TARGET_NAME, predictor_columns, prepare_targets
+from .calibration import calibration_summary
 
 CLASS_NAMES = ("low", "medium", "high")
 SEED = 20261004
+
+
+class SigmoidProbabilityCalibrator:
+    """Multiclass sigmoid map fitted on grouped out-of-fold base probabilities."""
+
+    def __init__(self, seed: int = SEED):
+        self.model = LogisticRegression(class_weight=None, max_iter=2000, random_state=seed)
+
+    def fit(self, probabilities: np.ndarray, labels: pd.Series) -> "SigmoidProbabilityCalibrator":
+        logits = np.log(np.clip(probabilities, 1e-7, 1.0))
+        self.model.fit(logits, labels)
+        self.classes_ = self.model.classes_
+        return self
+
+    def predict_proba(self, probabilities: np.ndarray) -> np.ndarray:
+        logits = np.log(np.clip(probabilities, 1e-7, 1.0))
+        observed = self.model.predict_proba(logits)
+        result = np.full((len(logits), len(CLASS_NAMES)), 1e-9, dtype=float)
+        for index, label in enumerate(self.classes_):
+            result[:, CLASS_NAMES.index(str(label))] = observed[:, index]
+        result /= result.sum(axis=1, keepdims=True)
+        return result
+
+
+class CalibratedMember:
+    def __init__(self, base: Pipeline, calibrator: SigmoidProbabilityCalibrator):
+        self.base = base
+        self.calibrator = calibrator
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        return self.calibrator.predict_proba(_class_probability_matrix(self.base, X))
+
+
+class CalibratedPipeline:
+    def __init__(self, members: list[CalibratedMember], features: list[str],
+                 reliability: dict[str, Any], metadata: dict[str, Any]):
+        self.members = members
+        self.features = features
+        self.reliability = reliability
+        self.metadata = metadata
+
+    def predict_proba(self, frame: pd.DataFrame) -> np.ndarray:
+        X = frame[self.features]
+        return np.mean([member.predict_proba(X) for member in self.members], axis=0)
+
+    def predict_raw_proba(self, frame: pd.DataFrame) -> np.ndarray:
+        X = frame[self.features]
+        return np.mean([_class_probability_matrix(member.base, X) for member in self.members], axis=0)
+
+    def predict(self, frame: pd.DataFrame) -> list[dict[str, Any]]:
+        from .calibration import risk_for_probabilities
+        return [risk_for_probabilities(p, self.reliability) for p in self.predict_proba(frame)]
+
+
+def _class_probability_matrix(model: Pipeline, X: pd.DataFrame) -> np.ndarray:
+    observed = model.predict_proba(X)
+    result = np.zeros((len(X), len(CLASS_NAMES)), dtype=float)
+    for index, label in enumerate(model.named_steps["classifier"].classes_):
+        result[:, CLASS_NAMES.index(str(label))] = observed[:, index]
+    return result
+
+
+def _inner_oof_probabilities(X: pd.DataFrame, y: pd.Series, groups: pd.Series,
+                             n_splits: int, seed: int) -> tuple[np.ndarray | None, int, str | None, list[Pipeline]]:
+    class_group_counts = {cls: int(groups.loc[y == cls].nunique()) for cls in CLASS_NAMES}
+    min_groups = min(class_group_counts.values(), default=0)
+    if min_groups < 2:
+        return None, 0, "Недостаточно независимых групп класса для внутренней калибровки.", []
+    max_inner = min(n_splits, min_groups, int(groups.nunique()))
+    for n_inner in range(max_inner, 1, -1):
+        splitter = StratifiedGroupKFold(n_splits=n_inner, shuffle=True, random_state=seed)
+        candidate_folds = list(splitter.split(X, y, groups))
+        if any(set(y.iloc[train_idx].unique()) != set(CLASS_NAMES)
+               or set(y.iloc[validation_idx].unique()) != set(CLASS_NAMES)
+               for train_idx, validation_idx in candidate_folds):
+            continue
+        output = np.full((len(y), len(CLASS_NAMES)), np.nan, dtype=float)
+        fitted_models = []
+        valid = True
+        for train_idx, validation_idx in candidate_folds:
+            if set(groups.iloc[train_idx]) & set(groups.iloc[validation_idx]):
+                valid = False
+                break
+            model = _pipeline(X.iloc[train_idx])
+            model.fit(X.iloc[train_idx], y.iloc[train_idx])
+            fitted_models.append(model)
+            output[validation_idx] = _class_probability_matrix(model, X.iloc[validation_idx])
+        if valid and np.isfinite(output).all():
+            return output, n_inner, None, fitted_models
+    return None, max_inner, "Недостаточно поддержки для внутренних grouped folds с полным набором классов.", []
+
+
+def fit_calibrated_pipeline(frame: pd.DataFrame, feature_set: str, include_robot: bool = False,
+                            n_splits: int = 5, seed: int = SEED, label: str = "") -> CalibratedPipeline:
+    data = frame.copy()
+    data["target_class"] = prepare_targets(data)
+    data = data.loc[data["target_class"].notna()].reset_index(drop=True)
+    y = data["target_class"].astype(str)
+    groups = data["respondent_group"].astype(str)
+    columns = predictor_columns(feature_set, include_robot=include_robot)
+    X = data[columns]
+    oof, n_inner, reason, ensemble_models = _inner_oof_probabilities(X, y, groups, n_splits, seed)
+    if oof is None:
+        raise ValueError(reason or "Недостаточно поддержки для калибровки")
+    outer_folds, outer_support = make_group_folds(data.assign(target_class=y), n_splits, seed)
+    if not outer_support["supported"]:
+        raise ValueError(outer_support["reason"] or "Недостаточно поддержки для оценки калибровки")
+    evaluated_oof, _, _, reason = _nested_calibrated_oof(X, y, groups, outer_folds, n_splits, seed)
+    if evaluated_oof is None:
+        raise ValueError(reason or "Недостаточно поддержки для независимой оценки калибровки")
+    members = []
+    splitter = StratifiedGroupKFold(n_splits=n_inner, shuffle=True, random_state=seed)
+    for member_index, (member_train, member_calibration) in enumerate(splitter.split(X, y, groups)):
+        member_base = _pipeline(X.iloc[member_train])
+        member_base.fit(X.iloc[member_train], y.iloc[member_train])
+        member_calibrator = SigmoidProbabilityCalibrator(seed + member_index).fit(
+            oof[member_calibration], y.iloc[member_calibration])
+        members.append(CalibratedMember(member_base, member_calibrator))
+    reliability = calibration_summary(y.to_numpy(), evaluated_oof, groups.to_numpy(), seed=seed)
+    return CalibratedPipeline(members, columns, reliability,
+                              {"label": label, "feature_set": feature_set,
+                               "robot_identity": include_robot, "seed": seed,
+                               "n_inner_folds": n_inner, "n_outer_folds": len(outer_folds),
+                               "n_groups": int(groups.nunique()), "classes": list(CLASS_NAMES),
+                               "calibration_method": "sigmoid"})
+
+
+def _nested_calibrated_oof(X: pd.DataFrame, y: pd.Series, groups: pd.Series,
+                           outer_folds: list[tuple[np.ndarray, np.ndarray]],
+                           n_splits: int, seed: int) -> tuple[np.ndarray | None, np.ndarray | None, list[dict[str, Any]], str | None]:
+    probabilities = np.full((len(y), len(CLASS_NAMES)), np.nan, dtype=float)
+    raw_probabilities = np.full((len(y), len(CLASS_NAMES)), np.nan, dtype=float)
+    fold_info: list[dict[str, Any]] = []
+    for fold_number, (train_idx, test_idx) in enumerate(outer_folds, start=1):
+        train_groups, test_groups = set(groups.iloc[train_idx]), set(groups.iloc[test_idx])
+        if train_groups & test_groups:
+            return None, None, fold_info, "Утечка respondent group между outer train/test."
+        train_x, train_y = X.iloc[train_idx], y.iloc[train_idx]
+        train_group_series = groups.iloc[train_idx].reset_index(drop=True)
+        train_y = train_y.reset_index(drop=True)
+        oof_train, inner_splits, reason, _inner_models = _inner_oof_probabilities(
+            train_x.reset_index(drop=True), train_y, train_group_series, n_splits, seed + fold_number)
+        if oof_train is None:
+            return None, None, fold_info, f"Фолд {fold_number}: {reason}"
+        ensemble_probabilities = []
+        ensemble_raw = []
+        inner_splitter = StratifiedGroupKFold(n_splits=inner_splits, shuffle=True,
+                                              random_state=seed + fold_number)
+        for member_index, (member_train, member_calibration) in enumerate(
+                inner_splitter.split(train_x.reset_index(drop=True), train_y, train_group_series)):
+            member_base = _inner_models[member_index]
+            member_calibrator = SigmoidProbabilityCalibrator(seed + fold_number * 100 + member_index).fit(
+                oof_train[member_calibration], train_y.iloc[member_calibration])
+            member_raw = _class_probability_matrix(member_base, X.iloc[test_idx])
+            ensemble_raw.append(member_raw)
+            ensemble_probabilities.append(member_calibrator.predict_proba(member_raw))
+        raw_probabilities[test_idx] = np.mean(ensemble_raw, axis=0)
+        probabilities[test_idx] = np.mean(ensemble_probabilities, axis=0)
+        fold_info.append({"fold": fold_number, "train_groups": len(train_groups),
+                          "test_groups": len(test_groups), "inner_folds": inner_splits,
+                          "groups_disjoint": True})
+    if not np.isfinite(probabilities).all() or not np.isfinite(raw_probabilities).all():
+        return None, None, fold_info, "Не получены вероятности для каждого внешнего тестового примера."
+    return probabilities, raw_probabilities, fold_info, None
+
+
+# End-to-end calibration uses respondent-grouped OOF predictions only.
+
+SEED = 20261004
+
 
 
 def make_group_folds(frame: pd.DataFrame, n_splits: int = 5, seed: int = SEED):
@@ -110,11 +281,24 @@ def evaluate_model(frame: pd.DataFrame, feature_set: str, include_robot: bool = 
                 "confusion_matrix": [[0] * 3 for _ in range(3)]}
     X, y = data[columns], data["target_class"]
     groups = data["respondent_group"].astype(str)
+    calibration_reason: str | None = None
     fold_results = []
     confusion = np.zeros((3, 3), dtype=int)
     fold_importance: list[dict[str, Any]] = []
     fold_coefficients: list[dict[str, Any]] = []
     majority_scores = []
+    nested_probabilities, raw_nested_probabilities, calibration_folds, calibration_reason = _nested_calibrated_oof(
+        X, y, groups.reset_index(drop=True), folds, n_splits, seed)
+    calibration = None
+    if nested_probabilities is not None and raw_nested_probabilities is not None:
+        calibration = calibration_summary(y.to_numpy(), nested_probabilities, groups.to_numpy(), seed=seed)
+        raw_calibration = calibration_summary(y.to_numpy(), raw_nested_probabilities, groups.to_numpy(), seed=seed)
+        calibration["uncalibrated_baseline"] = {key: raw_calibration[key] for key in
+                                                  ("brier_score", "log_loss", "top_label_ece_equal_width_5_bins")}
+        calibration["raw_reliability_bins"] = raw_calibration["reliability_bins"]
+        calibration["class_order"] = list(CLASS_NAMES)
+        calibration["folds"] = [{key: value for key, value in fold.items()
+                                   if not key.startswith("_")} for fold in calibration_folds]
     for fold_num, (train_idx, test_idx) in enumerate(folds, start=1):
         train_groups = set(groups.iloc[train_idx]); test_groups = set(groups.iloc[test_idx])
         if train_groups & test_groups:
@@ -178,8 +362,12 @@ def evaluate_model(frame: pd.DataFrame, feature_set: str, include_robot: bool = 
         detail = "; ".join(f"фолд {fold}: {', '.join(classes)}" for fold, classes in absent_by_fold.items())
         support_reason = (support_reason + " " if support_reason else "") + f"В тестовых фолдах отсутствуют классы: {detail}."
     is_supported = support["supported"] and len(evaluated) == len(folds) and not absent_by_fold
+    if calibration is None:
+        calibration_reason = calibration_reason or "Недостаточно поддержки для групповой калибровки."
     return {"label": label, "feature_set": feature_set, "robot_identity": include_robot,
-            "status": "supported" if is_supported else "insufficient_support",
+            "calibration_status": "supported" if calibration is not None else "insufficient_support",
+            "calibration_reason": calibration_reason, "calibration": calibration,
+            "status": "supported" if is_supported and calibration is not None else "insufficient_support",
             "reason": support_reason, "n": len(data), "class_support": support_counts,
             "class_group_support": support["class_groups"], "n_splits": support["n_splits"],
             "metrics": metrics, "per_class": per_class, "confusion_matrix": confusion.tolist(),

@@ -3,6 +3,7 @@ import pandas as pd
 
 from robo_anthro_score.data import ROBOTS, TARGET_NAME, predictor_columns
 from robo_anthro_score.modeling import evaluate_model, make_group_folds, run_analyses, summarize_confusion
+from robo_anthro_score.calibration import calibration_summary, risk_for_probabilities
 
 
 def sample_frame(n=30):
@@ -46,6 +47,7 @@ def test_evaluation_reproducible_and_reports_metrics():
     assert first["confusion_matrix"] == second["confusion_matrix"]
     assert first["metrics"] == second["metrics"]
     assert first["status"] == "supported"
+    assert first["calibration"]["class_order"] == ["low", "medium", "high"]
     assert set(first["per_class"]) == {"low", "medium", "high"}
     assert all(f["status"] == "evaluated" for f in first["folds"])
 
@@ -72,6 +74,103 @@ def test_target_class_presence_in_each_test_fold_is_checked():
     result = evaluate_model(frame, "appearance", n_splits=5, seed=4)
     assert result["status"] == "insufficient_support"
     assert "тестовых фолдах" in result["reason"]
+
+
+def test_calibration_metrics_and_cluster_bootstrap_are_reproducible():
+    y = np.array(["low", "medium", "high"] * 12)
+    groups = np.repeat([f"g{i}" for i in range(12)], 3)
+    probabilities = np.tile(np.array([[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8]]), (12, 1))
+    first = calibration_summary(y, probabilities, groups, seed=71, bootstrap_samples=80)
+    second = calibration_summary(y, probabilities, groups, seed=71, bootstrap_samples=80)
+    assert np.isclose(first["brier_score"], 0.06)
+    assert first["log_loss"] > 0
+    assert np.isclose(first["top_label_ece_equal_width_5_bins"], 0.2)
+    assert first["metric_ci95"] == second["metric_ci95"]
+    assert set(first["metric_ci95"]) == {"brier_score", "log_loss", "top_label_ece_equal_width_5_bins"}
+    assert first["accuracy_ci95"] == second["accuracy_ci95"]
+    assert first["reliability_bins"][0]["status"] == "supported"
+    assert first["reliability_bins"][0]["n_groups"] == 12
+    assert first["reliability_bins"][0]["accuracy_ci95"] is not None
+
+
+def test_group_bootstrap_intervals_vary_with_seed_for_heterogeneous_clusters():
+    y = np.array(["low", "medium", "high"] * 10)
+    groups = np.repeat([f"g{i}" for i in range(10)], 3)
+    probabilities = np.tile(np.array([[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8]]), (10, 1))
+    probabilities[::6] = [0.1, 0.8, 0.1]
+    first = calibration_summary(y, probabilities, groups, seed=17, bootstrap_samples=50)
+    second = calibration_summary(y, probabilities, groups, seed=17, bootstrap_samples=50)
+    third = calibration_summary(y, probabilities, groups, seed=99, bootstrap_samples=50)
+    assert first["metric_ci95"] == second["metric_ci95"]
+    assert first["metric_ci95"] != third["metric_ci95"]
+
+
+def test_calibration_metrics_match_perfect_endpoint_probabilities():
+    y = np.array(["low", "medium", "high"] * 10)
+    groups = np.repeat([f"g{i}" for i in range(30)], 1)
+    probabilities = np.eye(3)[[0, 1, 2] * 10].astype(float)
+    summary = calibration_summary(y, probabilities, groups, seed=11, bootstrap_samples=40)
+    assert np.isclose(summary["brier_score"], 0.0)
+    assert np.isclose(summary["log_loss"], 0.0)
+    assert np.isclose(summary["top_label_ece_equal_width_5_bins"], 0.0)
+    assert summary["reliability_bins"] == [{
+        "lower": 0.8, "upper": 1.0, "n_predictions": 30, "n_groups": 30,
+        "mean_confidence": 1.0, "accuracy": 1.0, "error_rate": 0.0,
+        "accuracy_ci95": [1.0, 1.0], "status": "supported"}]
+
+
+def test_inner_group_folds_reduce_for_rare_class_and_fail_explicitly_when_unsupported():
+    from robo_anthro_score.modeling import _inner_oof_probabilities
+
+    frame = sample_frame(30).reset_index(drop=True)
+    group_labels = np.repeat(["low"] * 14 + ["medium"] * 14 + ["high"] * 2, 2)
+    y = pd.Series(group_labels)
+    groups = frame["respondent_group"].astype(str)
+    X = frame[predictor_columns("appearance")]
+    first = _inner_oof_probabilities(X, y, groups, 5, 41)
+    second = _inner_oof_probabilities(X, y, groups, 5, 41)
+    assert first[0] is not None, first[2]
+    assert first[1] == 2  # The rare class limits inner folds deterministically.
+    assert first[1] == second[1]
+    assert first[2] == second[2] is None
+    np.testing.assert_allclose(first[0], second[0])
+    assert len(first[3]) == first[1]
+    assert np.isfinite(first[0]).all()
+
+    unsupported_y = y.copy()
+    unsupported_y.loc[groups == "group_28"] = "low"
+    unsupported = _inner_oof_probabilities(X, unsupported_y, groups, 5, 41)
+    assert unsupported[0] is None
+    assert unsupported[2]
+    assert unsupported[3] == []
+
+
+def test_single_prediction_risk_requires_reliability_group_support():
+    probabilities = [0.1, 0.8, 0.1]
+    insufficient = risk_for_probabilities(probabilities, {"reliability_bins": []})
+    assert insufficient["predicted_class"] == "medium"
+    assert insufficient["risk_status"] == "insufficient_support"
+    assert insufficient["empirical_error_rate"] is None
+    assert insufficient["empirical_error_ci95"] is None
+    summary = {"reliability_bins": [{"lower": 0.8, "upper": 1.0, "status": "supported",
+                                     "error_rate": 0.1, "accuracy_ci95": [0.8, 1.0],
+                                     "n_predictions": 30, "n_groups": 12}]}
+    supported = risk_for_probabilities(probabilities, summary)
+    assert np.isclose(supported["model_error_risk"], 0.2)
+    assert supported["empirical_error_rate"] == 0.1
+    np.testing.assert_allclose(supported["empirical_error_ci95"], [0.0, 0.2])
+    assert supported["reliability_bin_groups"] == 12
+
+
+def test_nested_calibrated_oof_has_no_group_leakage_and_repeats():
+    frame = sample_frame(60)
+    first = evaluate_model(frame, "appearance", n_splits=3, seed=14)
+    second = evaluate_model(frame, "appearance", n_splits=3, seed=14)
+    assert first["calibration_status"] == "supported"
+    assert first["calibration"] == second["calibration"]
+    assert all(fold["train_groups"] > 0 and fold["test_groups"] > 0 and fold["inner_folds"] >= 2
+               for fold in first["calibration"]["folds"])
+    assert "group_0" not in str(first)
 
 
 def test_pooled_models_share_identical_group_folds():

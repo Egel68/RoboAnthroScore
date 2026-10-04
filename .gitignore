@@ -13,3 +13,4 @@ __pycache__/
 # Generated reports (reproduce with the CLI)
 /results/
 /results_repro/
+/.uv-cache/model-calibration-report/
