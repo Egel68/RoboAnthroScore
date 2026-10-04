@@ -1,0 +1,15 @@
+# Source workbook contains personal data; do not commit it
+*.xlsx
+*.xlsx:Zone.Identifier
+
+# Local agent/session files, Python environments, and caches
+.dsh/
+.venv/
+.uv-cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+# Generated reports (reproduce with the CLI)
+/results/
+/results_repro/
