@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from .data import data_quality_summary, prepare_targets, read_workbook
+from .data import data_quality_summary, predictor_columns, prepare_targets, read_workbook
 from .modeling import SEED, run_analyses, fit_calibrated_pipeline
 from .model_artifacts import load_calibrated_model, save_calibrated_model
 from .reports import write_reports
@@ -102,7 +102,11 @@ def main() -> int:
                               "bootstrap": {"unit": "respondent_group", "samples": 300, "confidence": 0.95}},
               "target_bins": {"low": "[0,34)", "medium": "[34,67)", "high": "[67,101)"},
               "feature_sets": ["appearance", "extended"], "identity_predictor": "respondent IDs excluded; robot identity compared in pooled models",
-              "source_workbook_modified": False}
+              "shap": {"method": "PermutationExplainer probability output", "background_groups_per_fold": 8,
+                        "explanation_groups_per_fold": 4,
+                        "max_evals": 2 * len(predictor_columns("extended")) + 1,
+                        "seed_policy": "derived deterministically from analysis seed and fold"},
+               "source_workbook_modified": False}
     if args.quality_only:
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "data_quality.json").write_text(json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -2,7 +2,9 @@ import numpy as np
 import pandas as pd
 
 from robo_anthro_score.data import ROBOTS, TARGET_NAME, predictor_columns
-from robo_anthro_score.modeling import evaluate_model, make_group_folds, run_analyses, summarize_confusion
+from robo_anthro_score.modeling import (SHAP_BACKGROUND_ROWS, SHAP_GROUPS_PER_FOLD,
+                                        _aggregate_shap_for_outputs, _sample_group_rows,
+                                        evaluate_model, make_group_folds, run_analyses, summarize_confusion)
 from robo_anthro_score.calibration import calibration_summary, risk_for_probabilities
 
 
@@ -20,6 +22,37 @@ def sample_frame(n=30):
                              "impression_attractiveness", "impression_openness", "impression_warmth",
                              "impression_competence", "impression_safety"])}})
     return pd.DataFrame(rows)
+
+
+def test_shap_sampling_is_bounded_deterministic_and_group_aware():
+    groups = pd.Series([f"g{i}" for i in range(20) for _ in range(2)])
+    frame = pd.DataFrame({"x": np.arange(len(groups))})
+    background_a, n_background = _sample_group_rows(frame, groups, SHAP_BACKGROUND_ROWS, 37)
+    background_b, _ = _sample_group_rows(frame, groups, SHAP_BACKGROUND_ROWS, 37)
+    explain_a, n_explain = _sample_group_rows(frame, groups, SHAP_GROUPS_PER_FOLD, 91)
+    explain_b, _ = _sample_group_rows(frame, groups, SHAP_GROUPS_PER_FOLD, 91)
+    assert background_a.equals(background_b)
+    assert explain_a.equals(explain_b)
+    assert n_background <= SHAP_BACKGROUND_ROWS and n_explain == SHAP_GROUPS_PER_FOLD
+    assert len(background_a) == n_background and len(explain_a) == n_explain
+
+
+def test_shap_probability_outputs_are_class_specific_and_aggregated():
+    background = pd.DataFrame({"x": [0.0, 1.0], "z": [1.0, 0.0]})
+    explain = pd.DataFrame({"x": [0.25, 0.75], "z": [0.75, 0.25]})
+    predict = lambda values: np.column_stack((1 - values[:, 0], values[:, 0] * 0.6, values[:, 0] * 0.4))
+    first = _aggregate_shap_for_outputs(predict, background, explain, "base_probability", 17, 1, 2,
+                                        max_evals=5)
+    second = _aggregate_shap_for_outputs(predict, background, explain, "base_probability", 17, 1, 2,
+                                         max_evals=5)
+    stable_fields = ("feature", "output_type", "class", "mean_abs_shap", "n_explanations",
+                     "n_background_rows", "n_background_groups", "fold")
+    assert [{key: row[key] for key in stable_fields} for row in first] == [
+        {key: row[key] for key in stable_fields} for row in second]
+    assert {row["class"] for row in first} == {"low", "medium", "high"}
+    assert {row["output_type"] for row in first} == {"base_probability"}
+    assert all(row["mean_abs_shap"] >= 0 for row in first)
+    assert all("respondent" not in row and "values" not in row for row in first)
 
 
 def test_predictors_exclude_identifiers_and_target():
@@ -47,6 +80,15 @@ def test_evaluation_reproducible_and_reports_metrics():
     assert first["confusion_matrix"] == second["confusion_matrix"]
     assert first["metrics"] == second["metrics"]
     assert first["status"] == "supported"
+    assert first["shap_status"] == "supported"
+    assert all(fold["shap_status"] == "supported" for fold in first["shap_fold_status"])
+    assert {fold["shap_background_groups"] for fold in first["shap_fold_status"]} == {SHAP_BACKGROUND_ROWS}
+    assert {fold["shap_explanation_groups"] for fold in first["shap_fold_status"]} == {SHAP_GROUPS_PER_FOLD}
+    assert {item["output_type"] for item in first["shap_importance"]} == {
+        "base_probability", "calibrated_probability"}
+    assert {item["class"] for item in first["shap_importance"]} == {"low", "medium", "high"}
+    assert all(item["fold_count"] == 3 for item in first["shap_importance"])
+    assert all(item["fold_count"] == 3 for item in first["importance"])
     assert first["calibration"]["class_order"] == ["low", "medium", "high"]
     assert set(first["per_class"]) == {"low", "medium", "high"}
     assert all(f["status"] == "evaluated" for f in first["folds"])
