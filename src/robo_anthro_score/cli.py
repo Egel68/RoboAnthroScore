@@ -13,20 +13,20 @@ import pandas as pd
 from .data import data_quality_summary, predictor_columns, prepare_targets, read_workbook
 from .modeling import SEED, run_analyses, fit_calibrated_pipeline
 from .model_artifacts import load_calibrated_model, save_calibrated_model
-from .regression import MissingScoreLimitError, explain_percentage
-from .regression_artifacts import RegressionArtifactError, load_regression_model
+from .regression import MissingScoreLimitError
+from .regression_artifacts import RegressionArtifactError
+from .photo_analysis import adoption_deferred_notice as _adoption_deferred_notice
+from .photo_analysis import analyze_photo
 from .reports import write_reports
 from .vlm_client import (
     DEFAULT_ENDPOINT,
     DEFAULT_MODEL_VARIANT,
     DEFAULT_SEED,
     MODEL_PROFILES,
-    VLMClient,
     VLMClientError,
 )
-from .vlm_input import VLMInputError, read_supported_image
-from .vlm_rubric import CRITERION_CODES
-from .vlm_validation import VLMResponseValidationError, extract_validated
+from .vlm_input import VLMInputError
+from .vlm_validation import VLMResponseValidationError
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,113 +56,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _adoption_deferred_notice(
-    requested: bool, _parameters: dict[str, object] | None = None,
-) -> dict[str, str] | None:
-    """Never calculate P_внедр(A) until its equation is specified."""
-    if not requested:
-        return None
-    return {
-        "name": "P_внедр(A)",
-        "status": "deferred",
-        "reason": "formula_not_defined",
-        "message": "Расчёт P_внедр(A) отложен: точное уравнение не определено; поле не выводится.",
-    }
-
-
 def _photo_analysis(args: argparse.Namespace) -> dict[str, object]:
     """Run a complete local image-to-percentage analysis or fail without partial output."""
     try:
-        # Validate and fully decode the photo before contacting the local model.
-        read_supported_image(args.photo)
-        model, regression_metadata = load_regression_model(args.regression_artifact)
-        client = VLMClient(
-            endpoint=args.vlm_endpoint,
+        return analyze_photo(
+            args.photo,
+            regression_artifact=args.regression_artifact,
+            vlm_endpoint=args.vlm_endpoint,
             model_variant=args.model_variant,
-            seed=args.vlm_seed,
-        )
-        validated = extract_validated(client, args.photo, language=args.language)
-        prediction = explain_percentage(
-            model, validated.criteria, max_missing=args.max_missing,
+            vlm_seed=args.vlm_seed,
+            language=args.language,
+            max_missing=args.max_missing,
+            request_adoption_probability=args.request_adoption_probability,
         )
     except (VLMInputError, FileNotFoundError, RegressionArtifactError, VLMClientError,
             VLMResponseValidationError, MissingScoreLimitError, ValueError, OSError) as exc:
         raise SystemExit(f"Ошибка анализа фотографии: {exc}") from exc
-
-    vlm_metadata = validated.metadata()
-    shap_result = prediction["shap"]
-    validation_metrics = regression_metadata["metrics"]
-    criterion_explanations = [
-        {
-            "code": code,
-            "score": validated.criteria[code]["score"],
-            "evidence": validated.criteria[code]["evidence"],
-            "shap_contribution": shap_result["contributions"][code],
-            "shap_unit": "percentage_points",
-        }
-        for code in CRITERION_CODES
-    ]
-    result = {
-        "schema_version": "robo-anthro-photo-analysis-v1",
-        # Keep the raw object exactly 18 keys; runtime/provenance metadata stays separate.
-        "criteria": validated.criteria,
-        "criterion_explanations": criterion_explanations,
-        "prediction": {
-            "target": "anthropomorphism_percent_A",
-            "percentage": prediction["percentage"],
-            "raw_prediction": prediction["raw_prediction"],
-            "clamped": prediction["clamped"],
-            "expected_error": {
-                "validation_scheme": "leave_one_robot_out",
-                "mae": validation_metrics["leave_one_robot_out"]["mae"],
-                "r2": validation_metrics["leave_one_robot_out"]["r2"],
-            },
-            "expert_group_validation": {
-                "mae": validation_metrics["expert_group"]["mae"],
-                "r2": validation_metrics["expert_group"]["r2"],
-            },
-            "missing_count": prediction["missing_count"],
-            "missing_criteria": prediction["missing_criteria"],
-            "reliability_status": prediction["reliability_status"],
-            "imputation_method": prediction["imputation_method"],
-            "rubric_status": vlm_metadata["rubric_status"],
-            "status": "exploratory",
-            "clamp_note": "raw prediction was clipped to [0, 100]" if prediction["clamped"] else None,
-        },
-        "shap": {
-            **shap_result,
-            "unit": "percentage_points",
-            "causality_note": "SHAP describes associational model contributions; it does not establish causation.",
-        },
-        "assumptions": {
-            "R_псих": {
-                "value": None,
-                "status": "not_computed",
-                "kind": "parameter_assumption",
-                "parameter_source": "not_provided",
-                "note": "Параметрическое допущение; не измерено по экспертным данным. Значение и источник параметров не предоставлены.",
-            },
-        },
-        "model_metadata": {
-            "vlm": vlm_metadata,
-            "generation": {"temperature": 0, "seed": args.vlm_seed},
-            "regression": {
-                "model_version": regression_metadata["model_version"],
-                "model_name": regression_metadata["model_name"],
-                "feature_set": regression_metadata["feature_set"],
-                "seed": regression_metadata["seed"],
-                "validation_metrics": validation_metrics,
-            },
-        },
-        "interpretation": (
-            "The percentage is a regression estimate, not a direct measurement. The VLM rubric is provisional; "
-            "expert-scale alignment and end-to-end photographic accuracy are not validated."
-        ),
-    }
-    deferred = _adoption_deferred_notice(args.request_adoption_probability)
-    if deferred is not None:
-        result["deferred_calculations"] = [deferred]
-    return result
 
 
 def _save_photo_result(path: Path, result: dict[str, object]) -> None:
