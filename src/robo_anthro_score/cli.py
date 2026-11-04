@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -10,13 +13,35 @@ import pandas as pd
 from .data import data_quality_summary, predictor_columns, prepare_targets, read_workbook
 from .modeling import SEED, run_analyses, fit_calibrated_pipeline
 from .model_artifacts import load_calibrated_model, save_calibrated_model
+from .regression import MissingScoreLimitError, explain_percentage
+from .regression_artifacts import RegressionArtifactError, load_regression_model
 from .reports import write_reports
+from .vlm_client import (
+    DEFAULT_ENDPOINT,
+    DEFAULT_MODEL_VARIANT,
+    DEFAULT_SEED,
+    MODEL_PROFILES,
+    VLMClient,
+    VLMClientError,
+)
+from .vlm_input import VLMInputError, read_supported_image
+from .vlm_rubric import CRITERION_CODES
+from .vlm_validation import VLMResponseValidationError, extract_validated
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Анализ оценок человекоподобия роботов из книги Excel.")
     parser.add_argument("workbook", type=Path, nargs="?", help="Путь к исходной книге XLSX (только чтение).")
     parser.add_argument("--predict", type=Path, metavar="INPUT.json", help="Прогноз для JSON-объекта или массива объектов с признаками модели.")
+    parser.add_argument("--photo", type=Path, metavar="IMAGE", help="Локальный анализ одного фото робота через VLM и регрессор процента.")
+    parser.add_argument("--model-variant", choices=tuple(MODEL_PROFILES), default=DEFAULT_MODEL_VARIANT, help="Вариант VLM 3b/7b (по умолчанию 3b).")
+    parser.add_argument("--language", choices=("ru", "en"), default="ru", help="Язык оснований VLM.")
+    parser.add_argument("--vlm-endpoint", default=os.environ.get("ROBO_VLM_ENDPOINT", DEFAULT_ENDPOINT), help="Локальный loopback endpoint VLM.")
+    parser.add_argument("--vlm-seed", type=int, default=DEFAULT_SEED, help="Seed детерминированного извлечения VLM.")
+    parser.add_argument("--regression-artifact", type=Path, default=Path(os.environ.get("ROBO_REGRESSION_ARTIFACT", "results/regression/primary-ridge-18.joblib")), help="Доверенный локальный артефакт регрессора процента.")
+    parser.add_argument("--max-missing", type=int, default=3, help="Максимум null-оценок для прогноза процента (0–18).")
+    parser.add_argument("--result-file", type=Path, help="Дополнительно сохранить полный JSON анализа в локальный файл.")
+    parser.add_argument("--request-adoption-probability", action="store_true", help="Запросить P_внедр(A); расчёт отложен до определения формулы.")
     parser.add_argument("--model-artifact", type=Path, help="Путь к доверенному локальному model artifact для --predict или сохранения модели.")
     parser.add_argument("--fit-artifact", action="store_true", help="Полный анализ: сохранить финальную калиброванную модель.")
     parser.add_argument("--robot", choices=[f"robot_{i}" for i in range(1, 8)], help="Робот для обучения/проверки модели при --fit-artifact.")
@@ -31,8 +56,138 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _adoption_deferred_notice(
+    requested: bool, _parameters: dict[str, object] | None = None,
+) -> dict[str, str] | None:
+    """Never calculate P_внедр(A) until its equation is specified."""
+    if not requested:
+        return None
+    return {
+        "name": "P_внедр(A)",
+        "status": "deferred",
+        "reason": "formula_not_defined",
+        "message": "Расчёт P_внедр(A) отложен: точное уравнение не определено; поле не выводится.",
+    }
+
+
+def _photo_analysis(args: argparse.Namespace) -> dict[str, object]:
+    """Run a complete local image-to-percentage analysis or fail without partial output."""
+    try:
+        # Validate and fully decode the photo before contacting the local model.
+        read_supported_image(args.photo)
+        model, regression_metadata = load_regression_model(args.regression_artifact)
+        client = VLMClient(
+            endpoint=args.vlm_endpoint,
+            model_variant=args.model_variant,
+            seed=args.vlm_seed,
+        )
+        validated = extract_validated(client, args.photo, language=args.language)
+        prediction = explain_percentage(
+            model, validated.criteria, max_missing=args.max_missing,
+        )
+    except (VLMInputError, FileNotFoundError, RegressionArtifactError, VLMClientError,
+            VLMResponseValidationError, MissingScoreLimitError, ValueError, OSError) as exc:
+        raise SystemExit(f"Ошибка анализа фотографии: {exc}") from exc
+
+    vlm_metadata = validated.metadata()
+    shap_result = prediction["shap"]
+    validation_metrics = regression_metadata["metrics"]
+    criterion_explanations = [
+        {
+            "code": code,
+            "score": validated.criteria[code]["score"],
+            "evidence": validated.criteria[code]["evidence"],
+            "shap_contribution": shap_result["contributions"][code],
+            "shap_unit": "percentage_points",
+        }
+        for code in CRITERION_CODES
+    ]
+    result = {
+        "schema_version": "robo-anthro-photo-analysis-v1",
+        # Keep the raw object exactly 18 keys; runtime/provenance metadata stays separate.
+        "criteria": validated.criteria,
+        "criterion_explanations": criterion_explanations,
+        "prediction": {
+            "target": "anthropomorphism_percent_A",
+            "percentage": prediction["percentage"],
+            "raw_prediction": prediction["raw_prediction"],
+            "clamped": prediction["clamped"],
+            "expected_error": {
+                "validation_scheme": "leave_one_robot_out",
+                "mae": validation_metrics["leave_one_robot_out"]["mae"],
+                "r2": validation_metrics["leave_one_robot_out"]["r2"],
+            },
+            "expert_group_validation": {
+                "mae": validation_metrics["expert_group"]["mae"],
+                "r2": validation_metrics["expert_group"]["r2"],
+            },
+            "missing_count": prediction["missing_count"],
+            "missing_criteria": prediction["missing_criteria"],
+            "reliability_status": prediction["reliability_status"],
+            "imputation_method": prediction["imputation_method"],
+            "rubric_status": vlm_metadata["rubric_status"],
+            "status": "exploratory",
+            "clamp_note": "raw prediction was clipped to [0, 100]" if prediction["clamped"] else None,
+        },
+        "shap": {
+            **shap_result,
+            "unit": "percentage_points",
+            "causality_note": "SHAP describes associational model contributions; it does not establish causation.",
+        },
+        "assumptions": {
+            "R_псих": {
+                "value": None,
+                "status": "not_computed",
+                "kind": "parameter_assumption",
+                "parameter_source": "not_provided",
+                "note": "Параметрическое допущение; не измерено по экспертным данным. Значение и источник параметров не предоставлены.",
+            },
+        },
+        "model_metadata": {
+            "vlm": vlm_metadata,
+            "generation": {"temperature": 0, "seed": args.vlm_seed},
+            "regression": {
+                "model_version": regression_metadata["model_version"],
+                "model_name": regression_metadata["model_name"],
+                "feature_set": regression_metadata["feature_set"],
+                "seed": regression_metadata["seed"],
+                "validation_metrics": validation_metrics,
+            },
+        },
+        "interpretation": (
+            "The percentage is a regression estimate, not a direct measurement. The VLM rubric is provisional; "
+            "expert-scale alignment and end-to-end photographic accuracy are not validated."
+        ),
+    }
+    deferred = _adoption_deferred_notice(args.request_adoption_probability)
+    if deferred is not None:
+        result["deferred_calculations"] = [deferred]
+    return result
+
+
+def _save_photo_result(path: Path, result: dict[str, object]) -> None:
+    """Persist a completed JSON result locally; no user or respondent IDs are added."""
+    target = path.expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
 def main() -> int:
     args = build_parser().parse_args()
+    if args.request_adoption_probability and not args.photo:
+        raise SystemExit("--request-adoption-probability требует --photo")
+    if args.photo:
+        if (args.workbook or args.predict or args.fit_artifact or args.quality_only or args.robot
+                or args.feature_set or args.include_robot or args.exclude_robot or args.model_artifact):
+            raise SystemExit("--photo несовместим с workbook, --predict и режимами обучения/классификации")
+        result = _photo_analysis(args)
+        if args.result_file:
+            try:
+                _save_photo_result(args.result_file, result)
+            except OSError as exc:
+                raise SystemExit(f"Не удалось сохранить результат: {exc}") from exc
+        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
     if args.predict:
         if not args.model_artifact:
             raise SystemExit("Для --predict требуется --model-artifact")

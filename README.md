@@ -79,6 +79,43 @@ JSON — объект или массив объектов с теми же по
 
 Не коммитьте каталоги выходных данных или исходный workbook без специального решения о приватности. Локальный `.gitignore` исключает книгу, окружение и папки `results/`, `results_repro/`.
 
+## CLI: локальный анализ фотографии робота
+
+Для анализа фото через локальную VLM используйте host-side wrapper rootless Podman. Перед анализом VLM pod должен быть запущен, модель Qwen и mmproj должны находиться в `~/models`, а локальный регрессионный артефакт — на месте. Фото передаётся как путь на хосте (относительный от текущего каталога или абсолютный); поддерживаются PNG, JPG и JPEG. Контейнер получает фото только для чтения.
+
+```sh
+uv run robo-vlm-podman analyze --photo photos/robot_4.png --model-variant 3b --language ru --regression-artifact results/regression/primary-ridge-18.joblib --output-dir results/vlm/readme-smoke-2026-11-04 --output-name robot_4.json
+```
+
+Параметры:
+
+- `--model-variant` принимает `3b` (default) или `7b`; 7B требует заранее установленные соответствующие GGUF-файлы, модель не скачивается автоматически.
+- `--language` выбирает язык оснований VLM: `ru` или `en`. Он не меняет язык пользователя и не выбирает метрику оценки.
+- Путь `--output-dir` относится к каталогу результатов на хосте. `--output-name` — только имя файла, не путь; команда выводит полный JSON в stdout и сохраняет его в указанном каталоге.
+
+В JSON есть 18 пар «критерий/балл/evidence», объяснения SHAP, прогноз процента и runtime-метаданные модели/backend. Ожидаемая ошибка — глобальная leave-one-robot-out MAE текущего артефакта (около 13.84 процентного пункта), а не фактическая ошибка для конкретного фото. Прогнозы остаются `exploratory` с `rubric_status=provisional`: проверены только семь роботов, сопоставление фото экспертным меткам независимо не подтверждено, а ручная проверка обнаружила неподкреплённые основания. SHAP показывает ассоциации модели, не причинность. `P_внедр(A)` не рассчитывается, поскольку точное уравнение не определено; `R_псих` выводится только как null/not_computed параметрическое допущение с источником параметров `not_provided`. Повторные CLI-запуски `robot_4.png` с одинаковыми 3B/CUDA0/ru/temperature=0/seed=20261101 дали 65.52%, 69.32% и 67.72%; два запроса в одном pod различались по 8 из 18 баллов. Причина не установлена, поэтому фиксированный seed не гарантирует межзапросную воспроизводимость (подробности — в `results/vlm/smoke.md`).
+
+Фото и JSON остаются локальными; внешние API не используются, порт VLM на хост не публикуется, фото монтируется read-only. Не коммитьте фото, основания VLM или результаты без отдельной проверки приватности. JSON анализа не содержит respondent ID/ФИО, но сами evidence и фото могут раскрывать сведения об объекте или людях на изображении.
+
+## Podman quickstart (rootless)
+
+Нужен настроенный rootless Podman, `uv sync --locked`, локальный артефакт регрессора и веса модели вне Git. Команды ниже выполняются из корня репозитория; ожидается чистый/stopped pod. Веса и mmproj для default 3B должны находиться в `~/models` под точными именами `Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf` и `mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf`. Вариант 7B не входит в эту проверенную инструкцию: его локальные веса отсутствуют.
+
+Сборка использует pinned llama.cpp/CUDA и зафиксированные Python-зависимости. VLM-образ компилирует llama.cpp с CUDA и может собираться много минут; приведённый `--pull=never` предполагает, что pinned base images уже есть в локальном Podman store. На новом хосте уберите этот флаг, чтобы Podman получил base images по закреплённым digest. Если layer cache отсутствует, VLM build также получает pinned commit llama.cpp. Пользовательские веса, фотографии и результаты не копируются в образы (см. `.containerignore`).
+
+```sh
+podman build --pull=never --tag localhost/robo-anthro-vlm:b12032-cuda12.8.1 --file Containerfile.vlm .
+podman build --pull=never --tag localhost/robo-anthro-app:latest --file Containerfile.app .
+uv run robo-vlm-podman start --model-variant 3b --backend auto --models-dir ~/models
+uv run robo-vlm-podman status
+uv run robo-vlm-podman analyze --photo photos/robot_4.png --model-variant 3b --language ru --regression-artifact results/regression/primary-ridge-18.joblib --output-dir results/vlm/quickstart-2026-11-04 --output-name robot_4.json
+uv run robo-vlm-podman stop
+```
+
+`start` проверяет готовность сервера: `auto` использует CUDA, если rootless GPU probe и запас памяти успешны, иначе выбирает CPU при достаточном запасе RAM; на проверенном WSL-файле фактический backend был CUDA0, а явный CPU override также проверен. `status` показывает фактический backend, readiness и факт отсутствия опубликованных портов. `analyze` принимает локальный путь к фото, печатает JSON в stdout и сохраняет его в `results/vlm/quickstart-2026-11-04/robot_4.json`; каталог результатов — на хосте и не удаляется командой `stop`. Если нужно повторить пример в той же папке, выберите новый `--output-dir` или осознанно используйте `--overwrite`. `stop` удаляет только управляемый pod, не веса, исходные фото, образы или отчёты.
+
+Для другого каталога модели задайте `--models-dir /путь/к/моделям`; для другого фото укажите относительный или абсолютный `--photo`. Сеть pod не публикует порт VLM на хост: приложение и сервер используют внутренний `127.0.0.1:9931`. Прогноз остаётся exploratory/provisional; текущие smokes проверяют технический путь, а не end-to-end точность. Детальные показатели CUDA/CPU, отказ без сервиса и caveats grounding записаны в `results/vlm/smoke.md` и `results/vlm/end-to-end-2026-11-04/robot_4-evaluation.md`.
+
 ## Структура проекта
 
 ```text

@@ -11,6 +11,8 @@ from typing import Any
 import pandas as pd
 from openpyxl import load_workbook
 
+from .vlm_audit import EXPERT_SURVEY_REFERENCE_TYPE
+
 ROBOTS = tuple(f"robot_{i}" for i in range(1, 8))
 APPEARANCE_NAMES = (
     "body_proportions", "posture", "limbs", "body_covering", "clothing",
@@ -115,6 +117,7 @@ def read_workbook(path: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
                 elif "этничес" in header:
                     feature_offsets[11] = offset
             record: dict[str, Any] = {
+                "reference_type": EXPERT_SURVEY_REFERENCE_TYPE,
                 "respondent_group": group_token,
                 "robot": robot_key,
                 "gender": values[5],
