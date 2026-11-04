@@ -31,7 +31,8 @@ def write_reports(output_dir: str | Path, *, config: dict[str, Any], quality: di
     quality_path.write_text(json.dumps(safe_quality, ensure_ascii=False, indent=2, default=_json_default), encoding="utf-8")
     written.append(quality_path)
     config_path = out / "configuration.json"
-    config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2, default=_json_default), encoding="utf-8")
+    safe_config = {k: v for k, v in config.items() if k not in {"workbook", "input", "input_path"}}
+    config_path.write_text(json.dumps(safe_config, ensure_ascii=False, indent=2, default=_json_default), encoding="utf-8")
     written.append(config_path)
     class_path = out / "class_distribution.csv"
     class_counts.to_csv(class_path, index=False)
@@ -50,6 +51,8 @@ def write_reports(output_dir: str | Path, *, config: dict[str, Any], quality: di
                      "balanced_accuracy_std": metric.get("balanced_accuracy", {}).get("std"),
                      "majority_macro_f1_mean": result.get("majority_macro_f1_mean"),
                      "calibration_status": result.get("calibration_status"),
+                      "shap_status": result.get("shap_status"),
+                      "shap_reason": result.get("shap_reason"),
                       "calibration_reason": result.get("calibration_reason"),
                       "brier_score": (result.get("calibration") or {}).get("brier_score"),
                       "log_loss": (result.get("calibration") or {}).get("log_loss"),
@@ -109,14 +112,50 @@ def write_reports(output_dir: str | Path, *, config: dict[str, Any], quality: di
     coefficient_path = out / "predictor_coefficients.csv"
     pd.DataFrame(coefficient_rows, columns=["analysis", "feature", "coefficient_abs_mean", "fold_std"]).to_csv(coefficient_path, index=False)
     written.append(coefficient_path)
+    shap_rows = []
+    for result in results:
+        for item in result.get("shap_importance", []):
+            shap_rows.append({"analysis": result.get("label"), **item})
+    shap_path = out / "predictor_shap_importance.csv"
+    pd.DataFrame(shap_rows, columns=["analysis", "feature", "output_type", "class", "mean_abs_shap",
+                                     "fold_std", "fold_count", "n_explanations", "n_background_rows",
+                                     "n_background_groups", "mean_elapsed_seconds_per_fold", "peak_memory_mb"]).to_csv(shap_path, index=False)
+    runtime_path = out / "shap_runtime.json"
+    runtime_summary = {}
+    for result in results:
+        shap_config = result.get("shap_config", {}) or config.get("shap", {})
+        timing_rows = [item for item in result.get("shap_importance", []) if item.get("mean_elapsed_seconds_per_fold") is not None]
+        runtime_summary[result.get("label", "unknown")] = {
+            "status": result.get("shap_status", "insufficient_support"),
+            "fold_status": result.get("shap_fold_status", []),
+            "background_groups_per_fold": shap_config.get("background_groups_per_fold"),
+            "explanation_groups_per_fold": shap_config.get("explanation_groups_per_fold"),
+            "max_evals": shap_config.get("max_evals"),
+            "seed_policy": shap_config.get("seed_policy"),
+            "background_policy": shap_config.get("background_policy"),
+            "estimated_peak_memory_mb": max((item.get("peak_memory_mb", 0.0) for item in timing_rows), default=None),
+            "mean_elapsed_seconds_per_fold": float(pd.Series([item["mean_elapsed_seconds_per_fold"] for item in timing_rows]).mean()) if timing_rows else None,
+            "reason": result.get("shap_reason")}
+    runtime_path.write_text(json.dumps(runtime_summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    written.append(runtime_path)
     table_frame = pd.DataFrame(rows)
     markdown_table = "| " + " | ".join(map(str, table_frame.columns)) + " |\n"
     markdown_table += "| " + " | ".join("---" for _ in table_frame.columns) + " |\n"
     for _, table_row in table_frame.iterrows():
         cells = [str(value).replace("|", "\\|") for value in table_row.tolist()]
         markdown_table += "| " + " | ".join(cells) + " |\n"
+    methodology = (
+        "## Данные и обработка\n\n"
+        "Вход — локальная книга XLSX: семь роботных блоков шириной 20 колонок преобразуются в длинную таблицу, где строка означает одного респондента и одного робота («респондент × робот»). ID применяется только для группировки и проверки повторов и не входит в признаки; ФИО не используются. Целевая процентная оценка делится на low [0,34), medium [34,67), high [67,101). Пустые ячейки и Н/О трактуются как пропуски, не как нули. `appearance` содержит 13 признаков внешности; `extended` добавляет пять шкал впечатления, уверенность, возраст и пол; robot identity включается только в явно помеченных pooled-моделях.\n\n"
+        "Числовые признаки импутируются медианой и стандартизуются, категориальные импутируются модой и one-hot кодируются внутри каждого обучающего фолда. Target и respondent group не являются предикторами. Выходы агрегированы, индивидуальные записи не публикуются.\n\n"
+        "## Оценивание и калибровка\n\n"
+        "Базовый классификатор — логистическая регрессия с балансировкой классов. StratifiedGroupKFold разделяет данные по респондентам; pooled варианты используют одинаковые внешние фолды. Оценка выполняется на отложенных группах; sigmoid-калибраторы обучаются по grouped out-of-fold вероятностям внутри train части (nested), затем вероятности членов ансамбля усредняются. Качество классификации описывают macro-F1 и balanced accuracy; калибровки — multiclass Brier score, log loss и top-label ECE. Интервалы рассчитываются respondent-cluster bootstrap; reliability bins с менее чем 10 независимыми группами недостаточно поддержаны.\n\n"
+        "Статусы supported/insufficient_support и причина отсутствия метрик или SHAP приводятся в таблицах; при неподдержанной оценке числовой рейтинг не подменяется нулями.\n\n"
+        "## Интерпретация предикторов\n\n"
+        "Permutation importance — снижение held-out macro-F1 после перестановки признака, усреднённое по восьми повторам; сводки содержат оценённые folds и ранговую нестабильность; стандартное отклонение между фолдами отделено от вариации повторов. Ноль или отрицательное значение означает, что метрика в этих перестановках не ухудшилась. Ранговая вариация отмечает нестабильность порядка. В `extended` шкалы впечатления собраны в том же протоколе и близки к цели, а не являются независимой физической причиной. Коэффициенты — параметры преобразованных признаков логистической модели, не причинные эффекты. `predictor_shap_importance.csv` содержит mean absolute SHAP отдельно по модели, классу и базовому/калиброванному вероятностному выходу; background берётся только из outer train-групп, объяснения — из held-out групп. SHAP описывает поведение модели относительно background, не причинность; коррелированные признаки могут делить или маскировать вклады.\n\n"
+    )
     dev_md = out / "developer_report.md"
-    dev_md.write_text("# Анализ антропоморфности роботов\n\n"
+    dev_md.write_text("# Анализ антропоморфности роботов\n\n" + methodology +
                       "Результаты являются предиктивными ассоциациями, не причинными эффектами.\n"
                       "Перестановочная важность рассчитана на held-out фолдах; ранги с большим разбросом помечены unstable. Коэффициенты агрегированы из fold-local моделей.\n\n"
                       f"- Записей: {quality['row_count']}\n- Валидных целей: {quality['valid_target_count']}\n"
@@ -128,8 +167,14 @@ def write_reports(output_dir: str | Path, *, config: dict[str, Any], quality: di
                       encoding="utf-8")
     written.append(dev_md)
     table = pd.DataFrame(rows).to_html(index=False, escape=True, border=0, classes="metrics")
+    stakeholder_methodology = (
+        "<h2>Данные и обработка</h2><p>Локальная книга XLSX преобразуется из семи роботных блоков в строки «респондент × робот». ID используется только для группировки и проверки повторов; ФИО не входят в модель. Пустые значения и Н/О считаются пропусками, не нулями. Appearance содержит 13 детальных характеристик; extended добавляет пять шкал впечатления, уверенность, возраст и пол. Числовые поля импутируются медианой и стандартизуются, категориальные — модой и one-hot кодированием в каждом train-fold.</p>"
+        "<h2>Модель, оценивание и калибровка</h2><p>Используется сбалансированная логистическая регрессия. StratifiedGroupKFold удерживает респондентов целиком; pooled/per-robot варианты сравниваются отдельно. Nested grouped OOF sigmoid-калибровка обучается только внутри train folds. Macro-F1 и balanced accuracy оценивают классы; Brier score, log loss и top-label ECE — вероятности. Bootstrap интервалы кластеризованы по респондентам, reliability bins менее чем с 10 независимыми группами insufficient support. Неоценимые модели помечаются статусом и причиной, без фиктивной оценки.</p>"
+        "<h2>Интерпретация важности</h2><p>Permutation importance измеряет падение macro-F1 после восьми held-out перестановок; коэффициенты логистической регрессии — отдельный вспомогательный показатель. SHAP-сводки `predictor_shap_importance.csv` объясняют вероятности базового классификатора и калиброванного ансамбля по классам, с train-only background и held-out объяснениями. Все показатели описывают поведение/предсказательные ассоциации, не причинные эффекты; корреляция может делить и маскировать важность, нестабильность рангов ограничивает порядок, шкалы впечатления близки к целевой оценке и не являются независимыми физическими причинами.</p>"
+        "<h2>Доступные артефакты</h2><p>configuration.json, data_quality.json, class_distribution.csv, model_metrics.csv, model_results.json, calibration_metrics.csv, reliability_bins.csv, predictor_importance.csv, predictor_coefficients.csv, predictor_shap_importance.csv, shap_runtime.json, developer_report.md и stakeholder_report.html. SHAP-лимиты, версии анализов и оценка времени/памяти записаны в configuration.json и shap_runtime.json.</p>"
+    )
     stakeholder = out / "stakeholder_report.html"
-    stakeholder.write_text("<!doctype html><html lang=\"ru\"><meta charset=\"utf-8\"><title>Оценка антропоморфности</title>"
+    stakeholder.write_text("<!doctype html><html lang=\"ru\"><meta charset=\"utf-8\"><title>Оценка антропоморфности</title>" + stakeholder_methodology +
                            "<style>body{font:16px system-ui;max-width:1100px;margin:3rem auto;padding:0 1rem;color:#18212b}"
                            "table{border-collapse:collapse;width:100%;font-size:14px}td,th{border:1px solid #ccd3db;padding:.5rem;text-align:left}"
                            "th{background:#eef2f6}.note{background:#f4f7fa;padding:1rem}</style><body>"

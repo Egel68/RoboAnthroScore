@@ -10,6 +10,9 @@
 __pycache__/
 *.py[cod]
 
+# Local reference photos are supplied privately and must not be committed
+/photos/
+
 # Generated reports (reproduce with the CLI)
 /results/
 /results_repro/

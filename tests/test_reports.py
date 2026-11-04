@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -34,14 +35,28 @@ def test_aggregate_reports_and_privacy(tmp_path):
                 "importance_fold_values": [], "coefficients": [{"feature": "body_proportions", "coefficient_abs_mean": 0.2, "fold_std": 0.03}], "folds": []}]
     quality = {"row_count": 1, "valid_target_count": 1, "missing_target_count": 0,
                "respondent_count": 1, "missingness_by_robot": {}, "source_mapping": {"name": "should not export"}}
-    files = write_reports(tmp_path, config={"seed": 7, "workbook": "<local input workbook>",
-                                           "calibration": {"ensemble": "mean calibrated member probabilities"}},
+    frame["respondent_group"] = ["GROUP_SECRET_777"]
+    frame["name"] = ["PERSON_SECRET_777"]
+    frame["respondent_id"] = ["ID_SECRET_777"]
+    config_path = "/private/source/PATH_SECRET_777.xlsx"
+    files = write_reports(tmp_path, config={"seed": 7, "workbook": config_path,
+                                           "calibration": {"ensemble": "mean calibrated member probabilities"},
+                                            "shap": {"method": "PermutationExplainer probability output",
+                                                     "background_groups_per_fold": 8,
+                                                     "explanation_groups_per_fold": 4,
+                                                     "max_evals": 43, "seed_policy": "derived from seed and fold",
+                                                     "background_policy": "training groups only"}},
                           quality=quality, frame=frame, results=results)
-    assert len(files) == 11
+    assert len(files) == 12
     html = (tmp_path / "stakeholder_report.html").read_text()
     markdown = (tmp_path / "developer_report.md").read_text()
     assert "не причинность" in html
+    assert "корреляция может делить и маскировать важность" in html
+    assert "близки к целевой оценке" in html
+    assert "ранговую нестабильность" in markdown
     assert "macro_f1_mean" in markdown
+    assert "feature_set" in markdown
+    assert "appearance" in markdown
     assert "Brier score" in markdown
     assert "reliability bins" in html
     assert "Эмпирическая частота ошибки" in markdown
@@ -62,19 +77,60 @@ def test_aggregate_reports_and_privacy(tmp_path):
     assert set(reliability["probability_type"]) == {"calibrated", "uncalibrated"}
     metrics = pd.read_csv(tmp_path / "model_metrics.csv")
     assert metrics.loc[0, "feature_set"] == "appearance"
+    assert metrics.loc[0, "macro_f1_mean"] == 0.5
+    assert metrics.loc[0, "status"] == "supported"
     importance = pd.read_csv(tmp_path / "predictor_importance.csv")
     assert importance.loc[0, "rank_std_across_folds"] == 1.5
+    assert importance.loc[0, "importance_mean"] == 0.1
+    assert importance.loc[0, "importance_std_across_folds"] == 0.02
+    assert importance.loc[0, "fold_count"] == 3
+    assert importance.loc[0, "unstable_rank"]
+    assert list(importance.columns) == ["analysis", "feature", "importance_mean",
+                                        "importance_std_across_folds", "rank_std_across_folds",
+                                        "fold_count", "unstable_rank"]
     coefficients = pd.read_csv(tmp_path / "predictor_coefficients.csv")
     assert coefficients.loc[0, "feature"] == "body_proportions"
+    shap = pd.read_csv(tmp_path / "predictor_shap_importance.csv")
+    assert list(shap.columns) == ["analysis", "feature", "output_type", "class", "mean_abs_shap",
+                                  "fold_std", "fold_count", "n_explanations", "n_background_rows",
+                                  "n_background_groups", "mean_elapsed_seconds_per_fold", "peak_memory_mb"]
+    assert shap.empty
+    assert "predictor_shap_importance.csv" in html
+    assert "shap_runtime.json" in html
+    assert "model_results.json" in html
+    assert "configuration.json" in html
+    assert "data_quality.json" in html
+    assert "configuration.json" in html
+    assert "shap" in json.loads((tmp_path / "configuration.json").read_text())
+    assert "train-only background" in html
+    assert "background_groups_per_fold" in (tmp_path / "shap_runtime.json").read_text()
+    assert "explanation_groups_per_fold" in (tmp_path / "shap_runtime.json").read_text()
+    assert "max_evals" in (tmp_path / "shap_runtime.json").read_text()
+    assert "seed_policy" in (tmp_path / "shap_runtime.json").read_text()
+    runtime = json.loads((tmp_path / "shap_runtime.json").read_text())
+    assert runtime["robot_1_appearance"]["background_groups_per_fold"] == 8
+    assert runtime["robot_1_appearance"]["explanation_groups_per_fold"] == 4
+    assert runtime["robot_1_appearance"]["max_evals"] == 43
+    assert runtime["robot_1_appearance"]["seed_policy"] == "derived from seed and fold"
+    assert (tmp_path / "shap_runtime.json").exists()
+    assert "Оценивание и калибровка" in markdown
+    assert "респондент × робот" in markdown
+    assert "Данные и обработка" in html
     q = (tmp_path / "data_quality.json").read_text()
     assert "should not export" not in q
+    all_text_reports = "".join(path.read_text(encoding="utf-8") for path in tmp_path.iterdir()
+                               if path.is_file() and path.suffix in {".md", ".html"})
+    for sensitive in ("PERSON_SECRET_777", "ID_SECRET_777", "GROUP_SECRET_777", "PATH_SECRET_777"):
+        assert sensitive not in all_text_reports
     assert "Имя 0" not in html
     config_text = (tmp_path / "configuration.json").read_text()
     assert "personal-workbook.xlsx" not in config_text
-    import json
     config = json.loads(config_text)
     assert config["seed"] == 7
     assert config["calibration"]["ensemble"] == "mean calibrated member probabilities"
+    assert config["shap"]["background_groups_per_fold"] == 8
+    assert config["shap"]["explanation_groups_per_fold"] == 4
+    assert config["shap"]["max_evals"] == 43
     metrics = pd.read_csv(tmp_path / "model_metrics.csv")
     assert metrics.loc[0, "uncalibrated_brier_score"] == 0.25
     assert "brier_score" in metrics.loc[0, "metric_ci95"]

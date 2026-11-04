@@ -11,8 +11,11 @@ requires-python = ">=3.11,<3.14"
 dependencies = [
   "numpy>=2.1,<3",
   "openpyxl>=3.1,<4",
+  "pillow>=11.0,<13",
   "pandas>=2.2,<3",
+  "joblib>=1.4,<2",
   "scikit-learn>=1.6,<2",
+  "shap==0.48.0",
 ]
 
 [dependency-groups]
@@ -20,6 +23,7 @@ dev = ["pytest>=8.3,<9"]
 
 [project.scripts]
 robo-anthro = "robo_anthro_score.cli:main"
+robo-vlm-podman = "robo_anthro_score.podman_runtime:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/robo_anthro_score"]

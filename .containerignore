@@ -1,0 +1,13 @@
+.git/
+.dsh/
+.venv/
+.uv-cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.xlsx
+*.xlsx:Zone.Identifier
+photos/
+results/
+results_repro/
+models/

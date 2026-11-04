@@ -1,0 +1,67 @@
+# CUDA-capable llama.cpp build, pinned to the planning-time b12032 commit and CUDA 12.8.1 images.
+ARG LLAMA_CPP_COMMIT=dde879bc4f954b809892fd0d660515f42536394a
+ARG CUDA_BUILDER_IMAGE=docker.io/nvidia/cuda:12.8.1-devel-ubuntu22.04@sha256:6617a625f4090c76c545a0e7d63f2e441718ef9af7f4efe7dd1242a29e289fd7
+ARG CUDA_RUNTIME_IMAGE=docker.io/nvidia/cuda:12.8.1-runtime-ubuntu22.04@sha256:fcbbd60a5ad3db3a1c7375bf14546b369b54064c513224310b2026df50c7a9bd
+
+FROM ${CUDA_BUILDER_IMAGE} AS builder
+ARG LLAMA_CPP_COMMIT
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       build-essential ca-certificates cmake git libssl-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git init /src/llama.cpp \
+    && git -C /src/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git \
+    && git -C /src/llama.cpp fetch --depth 1 origin "${LLAMA_CPP_COMMIT}" \
+    && git -C /src/llama.cpp checkout --detach FETCH_HEAD \
+    && test "$(git -C /src/llama.cpp rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}"
+
+RUN cmake -S /src/llama.cpp -B /src/llama.cpp/build \
+       -DCMAKE_BUILD_TYPE=Release \
+       -DLLAMA_BUILD_NUMBER=12032 \
+       -DLLAMA_BUILD_COMMIT=${LLAMA_CPP_COMMIT} \
+       -DGGML_NATIVE=OFF \
+       -DGGML_OPENMP=ON \
+       -DGGML_CUDA=ON \
+       -DCMAKE_CUDA_ARCHITECTURES=75 \
+        -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -Wl,--no-as-needed -lcuda" \
+       -DLLAMA_BUILD_SERVER=ON \
+       -DLLAMA_BUILD_TESTS=OFF \
+       -DLLAMA_BUILD_EXAMPLES=OFF \
+       -DLLAMA_BUILD_UI=OFF \
+       -DLLAMA_USE_PREBUILT_UI=OFF \
+       -DLLAMA_CURL=OFF
+
+RUN cmake --build /src/llama.cpp/build --target llama-server --parallel 2
+
+RUN ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 \
+    && version="$(LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:/usr/local/cuda/lib64 /src/llama.cpp/build/bin/llama-server --version 2>&1)" \
+    && case "${version}" in *"build 12032"*"${LLAMA_CPP_COMMIT}"*) ;; *) printf '%s\n' "Unexpected llama-server version: ${version}" >&2; exit 1 ;; esac
+
+FROM ${CUDA_RUNTIME_IMAGE}
+ENV DEBIAN_FRONTEND=noninteractive \
+    LD_LIBRARY_PATH=/usr/local/lib/llama.cpp:/usr/local/cuda/lib64:/usr/lib/wsl/lib:/usr/local/lib/llama.cpp/stubs
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates curl libgcc-s1 libgomp1 libssl3 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /usr/local/lib/llama.cpp
+
+COPY --from=builder /src/llama.cpp/build/bin/llama-server /usr/local/bin/llama-server
+COPY --from=builder /src/llama.cpp/build/bin/*.so* /usr/local/lib/llama.cpp/
+COPY --from=builder /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/lib/llama.cpp/stubs/libcuda.so.1
+COPY --chmod=0755 llama-entrypoint.sh /usr/local/bin/llama-entrypoint
+
+LABEL org.opencontainers.image.title="RoboAnthroScore local VLM server" \
+      org.opencontainers.image.version="llama.cpp-b12032-cuda12.8.1" \
+      org.opencontainers.image.revision="dde879bc4f954b809892fd0d660515f42536394a"
+
+# Resolve runtime libraries and assert the pinned build before the image is accepted.
+RUN version="$(/usr/local/bin/llama-server --version 2>&1)" \
+    && case "${version}" in *"build 12032"*"dde879bc4f954b809892fd0d660515f42536394a"*) ;; *) printf '%s\n' "Unexpected llama-server version: ${version}" >&2; exit 1 ;; esac
+
+ENTRYPOINT ["/usr/local/bin/llama-entrypoint"]

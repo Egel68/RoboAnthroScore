@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter
+import time
+import tracemalloc
 from typing import Any
 
 import numpy as np
@@ -14,11 +16,15 @@ from sklearn.metrics import balanced_accuracy_score, confusion_matrix, f1_score
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
+import shap
 
 from .data import ROBOTS, TARGET_NAME, predictor_columns, prepare_targets
 from .calibration import calibration_summary
 
 CLASS_NAMES = ("low", "medium", "high")
+SHAP_BACKGROUND_ROWS = 8
+SHAP_MAX_EVALS = 2 * len(predictor_columns("extended")) + 1
+SHAP_GROUPS_PER_FOLD = 4
 SEED = 20261004
 
 
@@ -82,6 +88,94 @@ def _class_probability_matrix(model: Pipeline, X: pd.DataFrame) -> np.ndarray:
     return result
 
 
+def _sample_group_rows(frame: pd.DataFrame, groups: pd.Series, max_groups: int, seed: int
+                       ) -> tuple[pd.DataFrame, int]:
+    """Sample at most one deterministic observation per respondent group."""
+    group_values = groups.astype(str).reset_index(drop=True)
+    unique_groups = np.asarray(sorted(group_values.unique()))
+    rng = np.random.default_rng(seed)
+    if len(unique_groups) > max_groups:
+        selected_groups = np.sort(rng.choice(unique_groups, size=max_groups, replace=False))
+    else:
+        selected_groups = unique_groups
+    selected_indices = []
+    for group in selected_groups:
+        candidates = np.flatnonzero(group_values.to_numpy() == group)
+        selected_indices.append(int(rng.choice(candidates)))
+    return frame.iloc[selected_indices].reset_index(drop=True), int(len(selected_groups))
+
+
+def _summarize_shap_folds(fold_rows: list[dict[str, Any]], expected_fold_count: int) -> list[dict[str, Any]]:
+    """Summarize complete fold-level SHAP coverage without retaining row explanations."""
+    if not fold_rows:
+        return []
+    frame = pd.DataFrame(fold_rows)
+    summaries = []
+    keys = ["feature", "output_type", "class"]
+    for key, subset in frame.groupby(keys, sort=True):
+        if subset["fold"].nunique() != expected_fold_count:
+            continue
+        values = subset["mean_abs_shap"].astype(float).to_numpy()
+        summaries.append({"feature": key[0], "output_type": key[1], "class": key[2],
+                          "mean_abs_shap": float(np.mean(values)),
+                          "fold_std": float(np.std(values, ddof=1)) if len(values) > 1 else 0.0,
+                          "fold_count": int(len(values)),
+                          "n_explanations": int(subset["n_explanations"].sum()),
+                          "n_background_rows": int(subset["n_background_rows"].sum()),
+                          "n_background_groups": int(subset["n_background_groups"].sum()),
+                          "mean_elapsed_seconds_per_fold": float(subset["elapsed_seconds"].mean()),
+                          "peak_memory_mb": float(subset["peak_memory_mb"].max())})
+    return summaries
+
+
+def _aggregate_shap_for_outputs(predict_fn, background: pd.DataFrame, explain: pd.DataFrame,
+                                output_type: str, seed: int, fold: int, background_groups: int,
+                                *, max_evals: int = SHAP_MAX_EVALS
+                                ) -> list[dict[str, Any]]:
+    """Return mean absolute probability SHAP per input feature and class."""
+    if explain.empty or background.empty:
+        return []
+    def predict_typed(values):
+        frame = pd.DataFrame(values, columns=explain.columns)
+        for column in frame.columns:
+            try:
+                frame[column] = frame[column].astype(background[column].dtype)
+            except (TypeError, ValueError):
+                pass
+        return predict_fn(frame.to_numpy())
+
+    max_evals = max(max_evals, 2 * explain.shape[1] + 1)
+    explainer = shap.PermutationExplainer(
+        predict_typed, shap.maskers.Independent(background.to_numpy()),
+        feature_names=list(explain.columns), seed=seed)
+    tracemalloc.start()
+    started = time.perf_counter()
+    explanation = explainer(explain.to_numpy(), max_evals=max_evals, silent=True)
+    elapsed_seconds = time.perf_counter() - started
+    _, peak_memory_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    values = np.asarray(explanation.values, dtype=float)
+    if values.ndim == 2:
+        values = values[:, :, None]
+    if values.shape[:2] != (len(explain), explain.shape[1]):
+        raise ValueError(f"Unexpected SHAP dimensions: {values.shape}")
+    class_names = list(CLASS_NAMES)
+    if values.shape[2] != len(class_names):
+        class_names = [f"output_{index}" for index in range(values.shape[2])]
+    rows = []
+    for class_index, class_name in enumerate(class_names):
+        importance = np.mean(np.abs(values[:, :, class_index]), axis=0)
+        for feature, mean_abs in zip(explain.columns, importance):
+            rows.append({"feature": str(feature), "output_type": output_type,
+                         "class": class_name, "mean_abs_shap": float(mean_abs),
+                         "n_explanations": int(len(explain)),
+                         "n_background_rows": int(len(background)),
+                         "n_background_groups": int(background_groups), "fold": int(fold),
+                         "elapsed_seconds": float(elapsed_seconds),
+                         "peak_memory_mb": float(peak_memory_bytes / (1024 * 1024))})
+    return rows
+
+
 def _inner_oof_probabilities(X: pd.DataFrame, y: pd.Series, groups: pd.Series,
                              n_splits: int, seed: int) -> tuple[np.ndarray | None, int, str | None, list[Pipeline]]:
     class_group_counts = {cls: int(groups.loc[y == cls].nunique()) for cls in CLASS_NAMES}
@@ -127,7 +221,8 @@ def fit_calibrated_pipeline(frame: pd.DataFrame, feature_set: str, include_robot
     outer_folds, outer_support = make_group_folds(data.assign(target_class=y), n_splits, seed)
     if not outer_support["supported"]:
         raise ValueError(outer_support["reason"] or "Недостаточно поддержки для оценки калибровки")
-    evaluated_oof, _, _, reason = _nested_calibrated_oof(X, y, groups, outer_folds, n_splits, seed)
+    evaluated_oof, _, _, reason, _ = _nested_calibrated_oof(
+        X, y, groups, outer_folds, n_splits, seed, compute_shap=False)
     if evaluated_oof is None:
         raise ValueError(reason or "Недостаточно поддержки для независимой оценки калибровки")
     members = []
@@ -149,21 +244,23 @@ def fit_calibrated_pipeline(frame: pd.DataFrame, feature_set: str, include_robot
 
 def _nested_calibrated_oof(X: pd.DataFrame, y: pd.Series, groups: pd.Series,
                            outer_folds: list[tuple[np.ndarray, np.ndarray]],
-                           n_splits: int, seed: int) -> tuple[np.ndarray | None, np.ndarray | None, list[dict[str, Any]], str | None]:
+                           n_splits: int, seed: int, compute_shap: bool = False
+                           ) -> tuple[np.ndarray | None, np.ndarray | None, list[dict[str, Any]], str | None, list[dict[str, Any]]]:
     probabilities = np.full((len(y), len(CLASS_NAMES)), np.nan, dtype=float)
     raw_probabilities = np.full((len(y), len(CLASS_NAMES)), np.nan, dtype=float)
     fold_info: list[dict[str, Any]] = []
+    shap_fold_values: list[dict[str, Any]] = []
     for fold_number, (train_idx, test_idx) in enumerate(outer_folds, start=1):
         train_groups, test_groups = set(groups.iloc[train_idx]), set(groups.iloc[test_idx])
         if train_groups & test_groups:
-            return None, None, fold_info, "Утечка respondent group между outer train/test."
+            return None, None, fold_info, "Утечка respondent group между outer train/test.", shap_fold_values
         train_x, train_y = X.iloc[train_idx], y.iloc[train_idx]
         train_group_series = groups.iloc[train_idx].reset_index(drop=True)
         train_y = train_y.reset_index(drop=True)
         oof_train, inner_splits, reason, _inner_models = _inner_oof_probabilities(
             train_x.reset_index(drop=True), train_y, train_group_series, n_splits, seed + fold_number)
         if oof_train is None:
-            return None, None, fold_info, f"Фолд {fold_number}: {reason}"
+            return None, None, fold_info, f"Фолд {fold_number}: {reason}", shap_fold_values
         ensemble_probabilities = []
         ensemble_raw = []
         inner_splitter = StratifiedGroupKFold(n_splits=inner_splits, shuffle=True,
@@ -181,9 +278,51 @@ def _nested_calibrated_oof(X: pd.DataFrame, y: pd.Series, groups: pd.Series,
         fold_info.append({"fold": fold_number, "train_groups": len(train_groups),
                           "test_groups": len(test_groups), "inner_folds": inner_splits,
                           "groups_disjoint": True})
+
+        if not compute_shap:
+            continue
+        if not train_groups or not test_groups or not set(CLASS_NAMES).issubset(set(train_y.unique())):
+            fold_info[-1]["shap_status"] = "insufficient_support"
+            fold_info[-1]["shap_reason"] = "Outer fold lacks training classes or held-out groups."
+            continue
+        train_groups_reset = groups.iloc[train_idx].reset_index(drop=True)
+        test_groups_reset = groups.iloc[test_idx].reset_index(drop=True)
+        background, n_background_groups = _sample_group_rows(
+            train_x, train_groups_reset, SHAP_BACKGROUND_ROWS, seed + fold_number * 1000)
+        explain, _ = _sample_group_rows(
+            X.iloc[test_idx], test_groups_reset, SHAP_GROUPS_PER_FOLD, seed + fold_number * 2000)
+        try:
+            base_predict = lambda values: np.mean(
+                [_class_probability_matrix(member, pd.DataFrame(values, columns=X.columns))
+                 for member in _inner_models], axis=0)
+            fold_calibrators = [
+                SigmoidProbabilityCalibrator(seed + fold_number * 100 + member_index).fit(
+                    oof_train[member_calibration], train_y.iloc[member_calibration])
+                for member_index, (_, member_calibration) in enumerate(
+                    inner_splitter.split(train_x.reset_index(drop=True), train_y, train_group_series))]
+            calibrated_predict = lambda values: np.mean(
+                [calibrator.predict_proba(_class_probability_matrix(member, pd.DataFrame(values, columns=X.columns)))
+                 for member, calibrator in zip(_inner_models, fold_calibrators)], axis=0)
+            for output_type, predict_fn in (("base_probability", base_predict),
+                                            ("calibrated_probability", calibrated_predict)):
+                fold_rows = _aggregate_shap_for_outputs(
+                    predict_fn, background, explain, output_type,
+                    seed + fold_number, fold_number, n_background_groups)
+                if fold_rows and not np.allclose(predict_fn(explain.to_numpy()).sum(axis=1), 1.0,
+                                                 atol=1e-8):
+                    raise ValueError(f"{output_type} SHAP function does not return class probabilities")
+                shap_fold_values.extend(fold_rows)
+        except Exception as exc:
+            fold_info[-1]["shap_status"] = "failed"
+            fold_info[-1]["shap_reason"] = type(exc).__name__
+            shap_fold_values = [row for row in shap_fold_values if row["fold"] != fold_number]
+        else:
+            fold_info[-1]["shap_status"] = "supported"
+            fold_info[-1]["shap_background_groups"] = n_background_groups
+            fold_info[-1]["shap_explanation_groups"] = int(len(explain))
     if not np.isfinite(probabilities).all() or not np.isfinite(raw_probabilities).all():
-        return None, None, fold_info, "Не получены вероятности для каждого внешнего тестового примера."
-    return probabilities, raw_probabilities, fold_info, None
+        return None, None, fold_info, "Не получены вероятности для каждого внешнего тестового примера.", shap_fold_values
+    return probabilities, raw_probabilities, fold_info, None, shap_fold_values
 
 
 # End-to-end calibration uses respondent-grouped OOF predictions only.
@@ -287,8 +426,8 @@ def evaluate_model(frame: pd.DataFrame, feature_set: str, include_robot: bool = 
     fold_importance: list[dict[str, Any]] = []
     fold_coefficients: list[dict[str, Any]] = []
     majority_scores = []
-    nested_probabilities, raw_nested_probabilities, calibration_folds, calibration_reason = _nested_calibrated_oof(
-        X, y, groups.reset_index(drop=True), folds, n_splits, seed)
+    nested_probabilities, raw_nested_probabilities, calibration_folds, calibration_reason, shap_fold_values = _nested_calibrated_oof(
+        X, y, groups.reset_index(drop=True), folds, n_splits, seed, compute_shap=True)
     calibration = None
     if nested_probabilities is not None and raw_nested_probabilities is not None:
         calibration = calibration_summary(y.to_numpy(), nested_probabilities, groups.to_numpy(), seed=seed)
@@ -364,6 +503,12 @@ def evaluate_model(frame: pd.DataFrame, feature_set: str, include_robot: bool = 
     is_supported = support["supported"] and len(evaluated) == len(folds) and not absent_by_fold
     if calibration is None:
         calibration_reason = calibration_reason or "Недостаточно поддержки для групповой калибровки."
+    shap_summary = _summarize_shap_folds(shap_fold_values, expected_fold_count=len(folds))
+    shap_status = "supported" if shap_summary else "insufficient_support"
+    failed_shap_reasons = [fold.get("shap_reason") for fold in calibration_folds if fold.get("shap_reason")]
+    shap_reason = None if shap_summary else (failed_shap_reasons[0] if failed_shap_reasons else
+                                              ("SHAP explanation unavailable or unsupported in outer folds."
+                                               if calibration is not None else calibration_reason))
     return {"label": label, "feature_set": feature_set, "robot_identity": include_robot,
             "calibration_status": "supported" if calibration is not None else "insufficient_support",
             "calibration_reason": calibration_reason, "calibration": calibration,
@@ -373,8 +518,16 @@ def evaluate_model(frame: pd.DataFrame, feature_set: str, include_robot: bool = 
             "metrics": metrics, "per_class": per_class, "confusion_matrix": confusion.tolist(),
             "folds": fold_results, "majority_macro_f1_mean": float(np.mean(majority_scores)) if majority_scores else None,
             "importance": importance, "importance_fold_values": fold_importance,
-            "coefficients": coefficients,
-            "interpretation_note": "Permutation importance and coefficients are predictive associations, not causal effects; correlated predictors can share or obscure importance."}
+            "coefficients": coefficients, "shap_status": shap_status, "shap_reason": shap_reason,
+            "shap_config": {"method": "PermutationExplainer probability output", "background_groups_per_fold": SHAP_BACKGROUND_ROWS,
+                            "explanation_groups_per_fold": SHAP_GROUPS_PER_FOLD, "max_evals": SHAP_MAX_EVALS,
+                            "background_policy": "training groups only; at most one row per respondent",
+                             "seed_policy": "derived deterministically from analysis seed and fold"},
+            "shap_importance": shap_summary,
+            "shap_fold_status": [{key: value for key, value in fold.items()
+                                  if key in {"fold", "shap_status", "shap_reason", "shap_background_groups", "shap_explanation_groups"}}
+                                 for fold in calibration_folds],
+            "interpretation_note": "Permutation importance, SHAP values, and coefficients describe predictive associations/model behavior, not causal effects; correlated predictors can share or obscure importance."}
 
 
 def run_analyses(frame: pd.DataFrame, n_splits: int = 5, seed: int = SEED) -> list[dict[str, Any]]:

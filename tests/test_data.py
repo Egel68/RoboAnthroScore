@@ -35,6 +35,7 @@ def test_long_mapping_and_provenance(tmp_path):
     assert data.iloc[0].source_excel_row == 2
     assert data.iloc[0].target_source_column == 26
     assert mapping["groups"]["robot_7"]["excel_columns_1based"] == [128, 147]
+    assert set(data.reference_type) == {"expert_survey"}
     assert data.respondent_group.nunique() == 3
     assert "respondent_id" not in data.columns and "name" not in data.columns
 
