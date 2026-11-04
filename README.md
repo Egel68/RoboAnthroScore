@@ -97,6 +97,28 @@ uv run robo-vlm-podman analyze --photo photos/robot_4.png --model-variant 3b --l
 
 Фото и JSON остаются локальными; внешние API не используются, порт VLM на хост не публикуется, фото монтируется read-only. Не коммитьте фото, основания VLM или результаты без отдельной проверки приватности. JSON анализа не содержит respondent ID/ФИО, но сами evidence и фото могут раскрывать сведения об объекте или людях на изображении.
 
+## Web UI: загрузка фото и оценка в браузере
+
+Web-режим поднимает три отдельных контейнера в одном rootless Podman pod: Python UI, Python backend API и локальную VLM. Браузер обращается только к UI; UI проксирует загрузку во внутренний backend, backend вызывает VLM и применяет существующий регрессионный артефакт. На хост публикуется только loopback-порт UI, backend и VLM доступны исключительно внутри pod.
+
+Сначала соберите образы (как в Podman quickstart), затем одной командой запустите web-pod:
+
+```sh
+podman build --pull=never --tag localhost/robo-anthro-vlm:b12032-cuda12.8.1 --file Containerfile.vlm .
+podman build --pull=never --tag localhost/robo-anthro-app:latest --file Containerfile.app .
+uv run robo-vlm-podman web start --model-variant 3b --backend auto --models-dir ~/models --regression-artifact results/regression/primary-ridge-18.joblib
+uv run robo-vlm-podman web status
+uv run robo-vlm-podman web stop
+```
+
+После `web start` откройте <http://127.0.0.1:8080/>, выберите одно PNG/JPEG-фото и нажмите «Проанализировать». Команда проверяет rootless Podman, локальные образы, веса 3B/7B и совместимость артефакта/метаданных, создаёт управляемый pod `robo-anthro-web`, монтирует веса и артефакт только для чтения и ждёт готовности всех трёх сервисов. При сбое любого сервиса частично созданный pod удаляется, а команда сообщает сервис и причину.
+
+Параметры `web start`: `--host-port` (по умолчанию `8080`, публикуется как `127.0.0.1:<port>:8080`), `--model-variant 3b|7b`, `--backend auto|cpu|cuda`, `--models-dir`, `--app-image`, `--regression-artifact`, `--max-upload-bytes` (по умолчанию 20 MiB), `--max-missing`, `--language ru|en`, `--timeout` (ожидание готовности сервисов, секунды) и `--web-pod-name` (по умолчанию `robo-anthro-web`). `web status` проверяет health endpoints UI, backend и VLM по отдельности и не считает pod готовым при отказе любого из них; `web stop` удаляет только управляемый web-pod, не трогая веса, артефакт, фото и сохранённые результаты. Одновременный запуск CLI VLM-pod и web-pod отклоняется, поскольку оба загружают одну модель в RAM/VRAM.
+
+Загруженное фото проверяется по фактическому содержимому (расширение и имя файла не считаются доверенными), сохраняется в случайный временный путь и удаляется после успеха или ошибки; постоянная история запросов не создаётся, внешние API не используются. UI дополнительно проверяет `Host`/`Origin` и не включает CORS. Доступ ограничен loopback и не является аутентификацией: для удалённого доступа потребуется отдельный change с auth/TLS.
+
+Интерфейс показывает процент, ожидаемые MAE/R² leave-one-robot-out, число пропущенных оценок и статус надёжности, а также таблицу 18 критериев с баллом (null отображается как «нет оценки», не как ноль), основанием VLM и SHAP-вкладом в процентных пунктах. Предупреждения `exploratory`/`provisional` видны рядом с процентом: MAE — ожидаемая ошибка на незнакомом роботе, а не ошибка конкретного фото; вклады критериев не доказывают причинность. UI не показывает предыдущий или частичный прогноз при ошибке и не отправляет повторный запрос при повторном нажатии.
+
 ## Podman quickstart (rootless)
 
 Нужен настроенный rootless Podman, `uv sync --locked`, локальный артефакт регрессора и веса модели вне Git. Команды ниже выполняются из корня репозитория; ожидается чистый/stopped pod. Веса и mmproj для default 3B должны находиться в `~/models` под точными именами `Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf` и `mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf`. Вариант 7B не входит в эту проверенную инструкцию: его локальные веса отсутствуют.
@@ -119,7 +141,8 @@ uv run robo-vlm-podman stop
 ## Структура проекта
 
 ```text
-src/robo_anthro_score/   парсер книги, моделирование, отчёты, CLI
+src/robo_anthro_score/   парсер книги, моделирование, отчёты, CLI, VLM и web-сервисы
+src/robo_anthro_score/web/  FastAPI backend, same-origin UI, шаблоны и рендеринг результата
 tests/                   тесты схемы, целей, групповой CV и приватности
 openspec/changes/         план и отмеченные задачи OpenSpec
 pyproject.toml           зависимости, CLI и команды тестирования

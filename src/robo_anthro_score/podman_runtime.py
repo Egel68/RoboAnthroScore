@@ -24,6 +24,12 @@ DEFAULT_APP_IMAGE = "localhost/robo-anthro-app:latest"
 DEFAULT_MODEL_DIR = Path.home() / "models"
 DEFAULT_REGRESSION_ARTIFACT = Path("results/regression/primary-ridge-18.joblib")
 DEFAULT_RESULTS_DIR = Path("results/vlm")
+DEFAULT_WEB_POD_NAME = "robo-anthro-web"
+DEFAULT_WEB_HOST_PORT = 8080
+WEB_UI_PORT = 8080
+WEB_BACKEND_PORT = 8001
+WEB_VLM_PORT = 9931
+DEFAULT_WEB_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MEMORY_RESERVE_FRACTION = 0.20
 DEFAULT_START_TIMEOUT_SECONDS = 600
 DEFAULT_CONTEXT_SIZE = 8192
@@ -496,9 +502,12 @@ def _launch_vlm(
     return True, detail
 
 
-def _create_pod(pod: str) -> None:
-    result = _run(["pod", "create", "--name", pod, "--label",
-                   f"{MANAGED_POD_LABEL}={MANAGED_POD_VALUE}"])
+def _create_pod(pod: str, publish: Sequence[str] = ()) -> None:
+    command = ["pod", "create", "--name", pod, "--label",
+               f"{MANAGED_POD_LABEL}={MANAGED_POD_VALUE}"]
+    for mapping in publish:
+        command.extend(["--publish", mapping])
+    result = _run(command)
     _require_success(result, f"creating pod {pod}")
 
 
@@ -521,6 +530,11 @@ def start_service(args: argparse.Namespace) -> dict[str, object]:
         raise PodmanRuntimeError(
             f"VLM image {args.vlm_image} is not available locally; build it first with "
             "podman build --file Containerfile.vlm --tag localhost/robo-anthro-vlm:b12032-cuda12.8.1 ."
+        )
+    if _exists("pod", DEFAULT_WEB_POD_NAME):
+        raise PodmanRuntimeError(
+            f"Web pod {DEFAULT_WEB_POD_NAME} is running; run robo-vlm-podman web stop before "
+            "starting the CLI VLM pod (both load the same model into RAM/VRAM)."
         )
 
     pod = args.pod_name
@@ -812,6 +826,252 @@ def analyze_photo(args: argparse.Namespace) -> str:
     return result.stdout
 
 
+def _wait_for_http_health(
+    container: str, port: int, path: str, timeout_seconds: int,
+) -> tuple[bool, str]:
+    """Wait for an app-image service health endpoint using its own Python runtime."""
+    deadline = time.monotonic() + timeout_seconds
+    last_error = "health endpoint is not ready"
+    script = (
+        "import sys, urllib.request; "
+        f"urllib.request.urlopen('http://127.0.0.1:{port}{path}', timeout=5); "
+        "sys.exit(0)"
+    )
+    while time.monotonic() < deadline:
+        info = _inspect_container(container)
+        if info is None or not _container_running(info):
+            logs = _container_logs(container)
+            return False, logs[-4000:] or f"{container} exited before readiness"
+        health = _run(["exec", container, "python", "-c", script])
+        if health.returncode == 0:
+            return True, health.stdout.strip() or "ready"
+        last_error = health.stdout.strip()[-500:] or last_error
+        time.sleep(1)
+    return False, (
+        f"{container} readiness timed out after {timeout_seconds}s: {last_error}\n"
+        f"{_container_logs(container)[-4000:]}"
+    )
+
+
+def _web_pod_containers(pod: str) -> tuple[str, str, str]:
+    return f"{pod}-vlm", f"{pod}-backend", f"{pod}-ui"
+
+
+def _web_container_running(name: str) -> bool:
+    info = _inspect_container(name)
+    return info is not None and _container_running(info)
+
+
+def _launch_web_backend(
+    pod: str, container: str, artifact: Path, profile: VLMModelProfile,
+    app_image: str, host_port: int, max_upload_bytes: int, max_missing: int, language: str,
+) -> list[str]:
+    metadata = artifact.with_suffix(artifact.suffix + ".json")
+    if not artifact.is_file() or not metadata.is_file():
+        raise PodmanRuntimeError(
+            f"Regression artifact or metadata is missing: {artifact} and its .json. "
+            "The backend cannot issue percentage predictions without it."
+        )
+    return [
+        "run", "--detach", "--pull=never", "--pod", pod, "--name", container,
+        "--volume", f"{artifact.parent.resolve()}:/artifact:ro",
+        "--env", f"ROBO_REGRESSION_ARTIFACT=/artifact/{artifact.name}",
+        "--env", f"ROBO_VLM_ENDPOINT=http://127.0.0.1:{WEB_VLM_PORT}",
+        "--env", f"ROBO_VLM_MODEL_VARIANT={profile.variant}",
+        "--env", f"ROBO_WEB_MAX_UPLOAD_BYTES={max_upload_bytes}",
+        "--env", f"ROBO_WEB_MAX_MISSING={max_missing}",
+        "--env", f"ROBO_WEB_LANGUAGE={language}",
+        "--label", f"io.roboanthro.host_port={host_port}",
+        "--entrypoint", "robo-anthro-web-api",
+        app_image,
+    ]
+
+
+def _launch_web_ui(
+    pod: str, container: str, app_image: str, host_port: int, max_upload_bytes: int,
+    max_missing: int, proxy_timeout_seconds: int,
+) -> list[str]:
+    return [
+        "run", "--detach", "--pull=never", "--pod", pod, "--name", container,
+        "--env", f"ROBO_BACKEND_URL=http://127.0.0.1:{WEB_BACKEND_PORT}",
+        "--env", f"ROBO_WEB_HOST_PORT={host_port}",
+        "--env", f"ROBO_WEB_MAX_UPLOAD_BYTES={max_upload_bytes}",
+        "--env", f"ROBO_WEB_MAX_MISSING={max_missing}",
+        "--env", f"ROBO_UI_PROXY_TIMEOUT_SECONDS={proxy_timeout_seconds}",
+        "--label", f"io.roboanthro.host_port={host_port}",
+        "--entrypoint", "robo-anthro-web-ui",
+        app_image,
+    ]
+
+
+def _web_ready_services(pod: str, timeout_seconds: int) -> dict[str, dict[str, object]]:
+    vlm_container, backend_container, ui_container = _web_pod_containers(pod)
+    services: dict[str, dict[str, object]] = {}
+    if not _web_container_running(vlm_container):
+        services["vlm"] = {"ready": False, "detail": "container is not running"}
+    else:
+        ready, detail = _wait_for_health(vlm_container, timeout_seconds)
+        services["vlm"] = {"ready": ready, "detail": detail}
+    if not _web_container_running(backend_container):
+        services["backend"] = {"ready": False, "detail": "container is not running"}
+    else:
+        ready, detail = _wait_for_http_health(
+            backend_container, WEB_BACKEND_PORT, "/healthz", timeout_seconds,
+        )
+        services["backend"] = {"ready": ready, "detail": detail}
+    if not _web_container_running(ui_container):
+        services["ui"] = {"ready": False, "detail": "container is not running"}
+    else:
+        ready, detail = _wait_for_http_health(
+            ui_container, WEB_UI_PORT, "/healthz", timeout_seconds,
+        )
+        services["ui"] = {"ready": ready, "detail": detail}
+    return services
+
+
+def web_start(args: argparse.Namespace) -> dict[str, object]:
+    profile = get_model_profile(args.model_variant)
+    model_dir = args.models_dir.expanduser().resolve()
+    _model_files(model_dir, profile)
+    artifact = args.regression_artifact.expanduser().resolve()
+    for image, name in ((args.app_image, "application"), (args.vlm_image, "VLM")):
+        if not _exists("image", image):
+            raise PodmanRuntimeError(
+                f"{name} image {image} is not available locally; build it first: "
+                "podman build --file Containerfile.vlm --tag localhost/robo-anthro-vlm:b12032-cuda12.8.1 . "
+                "and podman build --file Containerfile.app --tag localhost/robo-anthro-app:latest ."
+            )
+    if _exists("pod", args.pod_name):
+        raise PodmanRuntimeError(
+            f"CLI VLM pod {args.pod_name} is running; stop it before starting the web pod "
+            "(both load the same model into RAM/VRAM)."
+        )
+
+    pod = args.web_pod_name
+    vlm_container, backend_container, ui_container = _web_pod_containers(pod)
+    if _exists("pod", pod):
+        _require_managed_pod(pod)
+        services = _web_ready_services(pod, min(args.timeout, 30))
+        if all(service["ready"] for service in services.values()):
+            return {
+                "state": "running", "pod": pod, "ready": True, "services": services,
+                "ui_url": f"http://127.0.0.1:{args.host_port}/", "host_port": args.host_port,
+                "ports_published": {"ui": f"127.0.0.1:{args.host_port}", "backend": None, "vlm": None},
+            }
+        raise PodmanRuntimeError(
+            f"Managed web pod {pod} exists but is not fully ready; run web stop before restarting"
+        )
+
+    gpu_probe: GPUProbe | None = None
+    if args.backend in {"auto", "cuda"}:
+        gpu_probe = probe_cuda(args.vlm_image)
+    if args.backend == "cuda" and (gpu_probe is None or not gpu_probe.available):
+        reason = gpu_probe.reason if gpu_probe else "CUDA probe was not performed"
+        raise PodmanRuntimeError(f"backend=cuda was requested but CUDA is unavailable: {reason}")
+    actual_backend = (
+        "cuda" if args.backend in {"auto", "cuda"} and gpu_probe and gpu_probe.available else "cpu"
+    )
+    fallback_reason: str | None = None
+    if args.backend == "auto" and actual_backend == "cpu":
+        fallback_reason = _clean_label_value(
+            gpu_probe.reason if gpu_probe else "GPU probe unavailable"
+        )
+    if actual_backend == "cpu":
+        enough, memory_detail = _check_cpu_memory(profile)
+        if not enough:
+            raise PodmanRuntimeError(f"CPU fallback is unsafe: {memory_detail}")
+
+    _create_pod(pod, publish=(f"127.0.0.1:{args.host_port}:{WEB_UI_PORT}",))
+    try:
+        launched, vlm_detail = _launch_vlm(
+            pod, vlm_container, args.vlm_image, model_dir, profile, actual_backend,
+            args.backend, fallback_reason, gpu_probe, args.timeout,
+        )
+        if not launched:
+            raise PodmanRuntimeError(
+                f"VLM startup failed on backend={actual_backend}: {vlm_detail}"
+            )
+
+        backend_command = _launch_web_backend(
+            pod, backend_container, artifact, profile, args.app_image,
+            args.host_port, args.max_upload_bytes, args.max_missing, args.language,
+        )
+        result = _run(backend_command)
+        if result.returncode != 0:
+            raise PodmanRuntimeError(
+                f"backend container failed to start: {result.stdout.strip()[-2000:]}"
+            )
+        backend_ready, backend_detail = _wait_for_http_health(
+            backend_container, WEB_BACKEND_PORT, "/healthz", args.timeout,
+        )
+        if not backend_ready:
+            raise PodmanRuntimeError(f"backend is not ready: {backend_detail}")
+
+        proxy_timeout = max(int(args.timeout), 300) + 60
+        ui_command = _launch_web_ui(
+            pod, ui_container, args.app_image, args.host_port, args.max_upload_bytes,
+            args.max_missing, proxy_timeout,
+        )
+        result = _run(ui_command)
+        if result.returncode != 0:
+            raise PodmanRuntimeError(
+                f"UI container failed to start: {result.stdout.strip()[-2000:]}"
+            )
+        ui_ready, ui_detail = _wait_for_http_health(
+            ui_container, WEB_UI_PORT, "/healthz", args.timeout,
+        )
+        if not ui_ready:
+            raise PodmanRuntimeError(f"UI is not ready: {ui_detail}")
+    except PodmanRuntimeError:
+        _remove_pod(pod)
+        raise
+
+    return {
+        "state": "running", "pod": pod, "ready": True,
+        "model_variant": profile.variant, "backend": actual_backend,
+        "fallback_reason": fallback_reason,
+        "ui_url": f"http://127.0.0.1:{args.host_port}/", "host_port": args.host_port,
+        "ports_published": {"ui": f"127.0.0.1:{args.host_port}", "backend": None, "vlm": None},
+        "services": {
+            "vlm": {"ready": True, "detail": vlm_detail},
+            "backend": {"ready": True, "detail": backend_detail},
+            "ui": {"ready": True, "detail": ui_detail},
+        },
+    }
+
+
+def web_status(args: argparse.Namespace) -> dict[str, object]:
+    pod = args.web_pod_name
+    if not _exists("pod", pod):
+        return {"state": "stopped", "pod": pod}
+    pod_info = _inspect_pod(pod)
+    if pod_info is None:
+        return {"state": "error", "pod": pod, "detail": "pod inspect failed"}
+    if _pod_labels(pod_info).get(MANAGED_POD_LABEL) != MANAGED_POD_VALUE:
+        return {"state": "unmanaged", "pod": pod,
+                "detail": "pod is not managed by robo-anthro-score; no changes were made"}
+    services = _web_ready_services(pod, 5)
+    ready = all(service["ready"] for service in services.values())
+    host_port = args.host_port
+    return {
+        "state": "running" if ready else "degraded",
+        "pod": pod,
+        "ready": ready,
+        "services": services,
+        "host_port": host_port,
+        "ports_published": {"ui": f"127.0.0.1:{host_port}", "backend": None, "vlm": None},
+    }
+
+
+def web_stop(args: argparse.Namespace) -> dict[str, object]:
+    pod = args.web_pod_name
+    if not _exists("pod", pod):
+        return {"state": "stopped", "pod": pod, "already_stopped": True}
+    _require_managed_pod(pod)
+    result = _run(["pod", "rm", "--force", pod])
+    _require_success(result, f"stopping managed web pod {pod}")
+    return {"state": "stopped", "pod": pod, "local_files_preserved": True}
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="robo-vlm-podman",
@@ -843,6 +1103,29 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--output-name")
     analyze.add_argument("--overwrite", action="store_true")
     analyze.add_argument("--max-missing", type=int, default=3)
+
+    web = subparsers.add_parser("web", help="управление web-режимом UI + backend + VLM")
+    web_sub = web.add_subparsers(dest="web_command", required=True)
+
+    web_start = web_sub.add_parser("start", help="запустить web-pod одной командой")
+    web_start.add_argument("--web-pod-name", default=DEFAULT_WEB_POD_NAME)
+    web_start.add_argument("--model-variant", choices=tuple(MODEL_PROFILES), default=DEFAULT_MODEL_VARIANT)
+    web_start.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
+    web_start.add_argument("--models-dir", type=Path, default=DEFAULT_MODEL_DIR)
+    web_start.add_argument("--timeout", type=int, default=DEFAULT_START_TIMEOUT_SECONDS)
+    web_start.add_argument("--host-port", type=int, default=DEFAULT_WEB_HOST_PORT)
+    web_start.add_argument("--app-image", default=os.environ.get("ROBO_APP_IMAGE", DEFAULT_APP_IMAGE))
+    web_start.add_argument("--regression-artifact", type=Path, default=DEFAULT_REGRESSION_ARTIFACT)
+    web_start.add_argument("--max-upload-bytes", type=int, default=DEFAULT_WEB_MAX_UPLOAD_BYTES)
+    web_start.add_argument("--max-missing", type=int, default=3)
+    web_start.add_argument("--language", choices=("ru", "en"), default="ru")
+
+    web_status = web_sub.add_parser("status", help="показать готовность UI, backend и VLM")
+    web_status.add_argument("--web-pod-name", default=DEFAULT_WEB_POD_NAME)
+    web_status.add_argument("--host-port", type=int, default=DEFAULT_WEB_HOST_PORT)
+
+    web_stop = web_sub.add_parser("stop", help="остановить web-pod, сохранив локальные файлы")
+    web_stop.add_argument("--web-pod-name", default=DEFAULT_WEB_POD_NAME)
     return parser
 
 
@@ -860,6 +1143,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "analyze":
             output = analyze_photo(args)
             print(output, end="" if output.endswith("\n") else "\n")
+        elif args.command == "web":
+            if args.web_command == "start":
+                print(json.dumps(web_start(args), ensure_ascii=False, indent=2))
+            elif args.web_command == "status":
+                print(json.dumps(web_status(args), ensure_ascii=False, indent=2))
+            elif args.web_command == "stop":
+                print(json.dumps(web_stop(args), ensure_ascii=False, indent=2))
+            else:
+                raise AssertionError(f"unhandled web command: {args.web_command}")
         else:
             raise AssertionError(f"unhandled command: {args.command}")
     except (PodmanRuntimeError, ValueError) as exc:

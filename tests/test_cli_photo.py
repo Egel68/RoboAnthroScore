@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 from PIL import Image
 
-from robo_anthro_score import cli
+from robo_anthro_score import cli, photo_analysis
 from robo_anthro_score.data import ROBOTS, TARGET_NAME
 from robo_anthro_score.regression import REGRESSION_FEATURE_SETS, make_regression_pipeline
 from robo_anthro_score.vlm_client import VLMResponse
@@ -53,7 +53,7 @@ def _fake_runtime(monkeypatch, language="ru"):
     model = make_regression_pipeline("ridge", seed=17)
     frame = _training_frame()
     model.fit(frame.loc[:, REGRESSION_FEATURE_SETS["criteria"]], frame[TARGET_NAME])
-    monkeypatch.setattr(cli, "load_regression_model", lambda _path: (model, _metadata()))
+    monkeypatch.setattr(photo_analysis, "load_regression_model", lambda _path: (model, _metadata()))
 
     class FakeClient:
         def __init__(self, **kwargs):
@@ -64,9 +64,32 @@ def _fake_runtime(monkeypatch, language="ru"):
         model_variant="3b", backend="cpu", fallback_reason="CUDA probe unavailable",
     )
     validated = ValidatedVLMResult(criteria=_criteria(), response=response, attempts=1)
-    monkeypatch.setattr(cli, "VLMClient", FakeClient)
-    monkeypatch.setattr(cli, "extract_validated", lambda _client, _photo, language: validated)
+    monkeypatch.setattr(photo_analysis, "VLMClient", FakeClient)
+    monkeypatch.setattr(photo_analysis, "extract_validated", lambda _client, _photo, language: validated)
     return model
+
+
+def test_cli_and_core_produce_equivalent_photo_analysis(tmp_path, monkeypatch):
+    photo = tmp_path / "robot.png"
+    Image.new("RGB", (8, 8), color="white").save(photo)
+    model = _fake_runtime(monkeypatch)
+    args = cli.build_parser().parse_args([
+        "--photo", str(photo), "--regression-artifact", str(tmp_path / "regression.joblib"),
+    ])
+
+    cli_result = cli._photo_analysis(args)
+    core_result = photo_analysis.analyze_photo(
+        photo,
+        regression_model=model,
+        regression_metadata=_metadata(),
+        vlm_client=object(),
+        vlm_seed=args.vlm_seed,
+        language=args.language,
+        max_missing=args.max_missing,
+    )
+
+    assert cli_result == core_result
+    assert cli_result["schema_version"] == "robo-anthro-photo-analysis-v1"
 
 
 def test_photo_cli_outputs_and_saves_provisional_analysis_without_pii(tmp_path, monkeypatch, capsys):
@@ -161,7 +184,7 @@ def test_photo_cli_rejects_unsupported_file_before_vlm_call(tmp_path, monkeypatc
     photo = tmp_path / "not-an-image.txt"
     photo.write_text("private", encoding="utf-8")
     monkeypatch.setattr("sys.argv", ["robo-anthro", "--photo", str(photo)])
-    monkeypatch.setattr(cli, "VLMClient", lambda **_kwargs: pytest.fail("VLM must not be called"))
+    monkeypatch.setattr(photo_analysis, "VLMClient", lambda **_kwargs: pytest.fail("VLM must not be called"))
 
     with pytest.raises(SystemExit, match="Unsupported image format"):
         cli.main()
